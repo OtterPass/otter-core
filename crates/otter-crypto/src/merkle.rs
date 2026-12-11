@@ -1,4 +1,7 @@
 //! Keyed `BLAKE3` binary Merkle tree supporting $O(\log N)$ inclusion proofs against server rollback/tampering.
+//!
+//! Uses RFC 6962 odd-node promotion and binds explicit `leaf_count_be` into the root digest
+//! so `CVE-2012-2459`-style odd-leaf duplication yields a strictly distinct Merkle root.
 
 use crate::{kdf::DerivedKey, memory::ct_eq};
 
@@ -10,15 +13,17 @@ pub fn merkle_leaf_hash(
     item_id: &[u8],
     revision: u64,
     envelope_mac: &[u8],
-) -> [u8; DIGEST_LEN] {
-    let mut hasher = blake3::Hasher::new_keyed(merkle_key.as_bytes());
-    hasher.update(b"otter:merkle-leaf:");
-    hasher.update(&(item_id.len() as u32).to_be_bytes());
-    hasher.update(item_id);
-    hasher.update(&revision.to_be_bytes());
-    hasher.update(&(envelope_mac.len() as u32).to_be_bytes());
-    hasher.update(envelope_mac);
-    *hasher.finalize().as_bytes()
+) -> Result<[u8; DIGEST_LEN], crate::error::CryptoError> {
+    merkle_key.expose_read(|key| {
+        let mut hasher = blake3::Hasher::new_keyed(key);
+        hasher.update(b"otter:merkle-leaf:");
+        hasher.update(&(item_id.len() as u32).to_be_bytes());
+        hasher.update(item_id);
+        hasher.update(&revision.to_be_bytes());
+        hasher.update(&(envelope_mac.len() as u32).to_be_bytes());
+        hasher.update(envelope_mac);
+        *hasher.finalize().as_bytes()
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,53 +36,68 @@ pub struct MerkleProofStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerkleProof {
     pub leaf_index: usize,
+    pub leaf_count: u64,
     pub steps: Vec<MerkleProofStep>,
 }
 
 /// Binary Merkle tree built over ordered `BLAKE3` item leaf digests.
+#[derive(Debug)]
 pub struct MerkleTree {
+    leaf_count: u64,
     levels: Vec<Vec<[u8; DIGEST_LEN]>>,
+    root: [u8; DIGEST_LEN],
 }
 
 impl MerkleTree {
-    pub fn build(merkle_key: &DerivedKey, leaves: &[[u8; DIGEST_LEN]]) -> Self {
-        let key = *merkle_key.as_bytes();
-        if leaves.is_empty() {
-            let empty_root = *blake3::Hasher::new_keyed(&key)
-                .update(b"otter:merkle-empty")
-                .finalize()
-                .as_bytes();
-            return Self {
-                levels: vec![vec![empty_root]],
-            };
-        }
-
-        let mut levels = Vec::new();
-        levels.push(leaves.to_vec());
-
-        while levels.last().is_some_and(|lvl| lvl.len() > 1) {
-            let current = levels.last().expect("non-empty levels");
-            let mut next = Vec::with_capacity(current.len().div_ceil(2));
-            for pair in current.chunks(2) {
-                if pair.len() == 2 {
-                    next.push(hash_pair(&key, &pair[0], &pair[1]));
-                } else {
-                    // Odd leaf duplicates itself at node boundary unambiguously with node tag.
-                    next.push(hash_pair(&key, &pair[0], &pair[0]));
-                }
+    pub fn build(
+        merkle_key: &DerivedKey,
+        leaves: &[[u8; DIGEST_LEN]],
+    ) -> Result<Self, crate::error::CryptoError> {
+        merkle_key.expose_read(|key| {
+            let leaf_count = leaves.len() as u64;
+            if leaves.is_empty() {
+                let root = finalize_root(key, 0, &[0u8; DIGEST_LEN]);
+                return Self {
+                    leaf_count: 0,
+                    levels: Vec::new(),
+                    root,
+                };
             }
-            levels.push(next);
-        }
 
-        Self { levels }
+            let mut levels = Vec::new();
+            levels.push(leaves.to_vec());
+
+            while levels.last().is_some_and(|lvl| lvl.len() > 1) {
+                let current = levels.last().expect("non-empty levels");
+                let mut next = Vec::with_capacity(current.len().div_ceil(2));
+                for pair in current.chunks(2) {
+                    if pair.len() == 2 {
+                        next.push(hash_pair(key, &pair[0], &pair[1]));
+                    } else {
+                        // RFC 6962 odd-node promotion: never duplicate odd leaves.
+                        next.push(pair[0]);
+                    }
+                }
+                levels.push(next);
+            }
+
+            let top = levels
+                .last()
+                .and_then(|lvl| lvl.first())
+                .copied()
+                .unwrap_or([0u8; DIGEST_LEN]);
+            let root = finalize_root(key, leaf_count, &top);
+
+            Self {
+                leaf_count,
+                levels,
+                root,
+            }
+        })
     }
 
     pub fn root(&self) -> [u8; DIGEST_LEN] {
-        self.levels
-            .last()
-            .and_then(|top| top.first())
-            .copied()
-            .unwrap_or([0u8; DIGEST_LEN])
+        self.root
     }
 
     pub fn prove_inclusion(&self, leaf_index: usize) -> Option<MerkleProof> {
@@ -90,23 +110,27 @@ impl MerkleTree {
 
         for level in &self.levels[..self.levels.len().saturating_sub(1)] {
             let is_left = idx.is_multiple_of(2);
-            let sibling_idx = if is_left {
+            if is_left {
                 if idx + 1 < level.len() {
-                    idx + 1
-                } else {
-                    idx
+                    steps.push(MerkleProofStep {
+                        sibling: level[idx + 1],
+                        sibling_on_right: true,
+                    });
                 }
             } else {
-                idx - 1
-            };
-            steps.push(MerkleProofStep {
-                sibling: level[sibling_idx],
-                sibling_on_right: is_left,
-            });
+                steps.push(MerkleProofStep {
+                    sibling: level[idx - 1],
+                    sibling_on_right: false,
+                });
+            }
             idx /= 2;
         }
 
-        Some(MerkleProof { leaf_index, steps })
+        Some(MerkleProof {
+            leaf_index,
+            leaf_count: self.leaf_count,
+            steps,
+        })
     }
 }
 
@@ -116,17 +140,22 @@ pub fn verify_inclusion(
     expected_root: &[u8; DIGEST_LEN],
     leaf: &[u8; DIGEST_LEN],
     proof: &MerkleProof,
-) -> bool {
-    let key = merkle_key.as_bytes();
-    let mut current = *leaf;
-    for step in &proof.steps {
-        current = if step.sibling_on_right {
-            hash_pair(key, &current, &step.sibling)
-        } else {
-            hash_pair(key, &step.sibling, &current)
-        };
+) -> Result<bool, crate::error::CryptoError> {
+    if proof.leaf_count == 0 || (proof.leaf_index as u64) >= proof.leaf_count {
+        return Ok(false);
     }
-    ct_eq(&current, expected_root)
+    merkle_key.expose_read(|key| {
+        let mut current = *leaf;
+        for step in &proof.steps {
+            current = if step.sibling_on_right {
+                hash_pair(key, &current, &step.sibling)
+            } else {
+                hash_pair(key, &step.sibling, &current)
+            };
+        }
+        let candidate_root = finalize_root(key, proof.leaf_count, &current);
+        ct_eq(&candidate_root, expected_root)
+    })
 }
 
 #[inline]
@@ -139,5 +168,18 @@ fn hash_pair(
     hasher.update(b"otter:merkle-node:");
     hasher.update(left);
     hasher.update(right);
+    *hasher.finalize().as_bytes()
+}
+
+#[inline]
+fn finalize_root(
+    key: &[u8; DIGEST_LEN],
+    leaf_count: u64,
+    top_hash: &[u8; DIGEST_LEN],
+) -> [u8; DIGEST_LEN] {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(b"otter:merkle-root:");
+    hasher.update(&leaf_count.to_be_bytes());
+    hasher.update(top_hash);
     *hasher.finalize().as_bytes()
 }

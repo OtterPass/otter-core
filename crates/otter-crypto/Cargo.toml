@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+argon2.workspace = true
 blake3.workspace = true
 libc.workspace = true
 ml-kem.workspace = true

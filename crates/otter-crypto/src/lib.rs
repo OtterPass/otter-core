@@ -1,4 +1,5 @@
-//! Cryptography kernel for Otter (`ring` + `ML-KEM-768` + `OPAQUE` + `BLAKE3` + `GuardedSecret`).
+//! Cryptography kernel for Otter (`ring` + `ML-KEM-768` + `OPAQUE` + `BLAKE3` + `GuardedSecret` + `STREAM`).
+#![warn(missing_debug_implementations)]
 
 pub mod aead;
 pub mod error;
@@ -12,6 +13,7 @@ pub mod passkeys;
 pub mod pq_pairing;
 pub mod secret_key;
 pub mod shamir;
+pub mod stream;
 
 pub use aead::{
     open_aes256_gcm, open_aes256_gcm_in_place, open_kc_aes256_gcm, seal_aes256_gcm,
@@ -21,9 +23,10 @@ pub use aead::{
 pub use error::CryptoError;
 pub use guarded::GuardedSecret;
 pub use kdf::{
-    derive_master_keys_2skd, derive_vault_subkeys, hmac_sha256, normalize_password, DerivedKey,
-    KdfConfig, MasterKeys, VaultSubkeys, DEFAULT_PBKDF2_ITERATIONS, KEY_LEN, MIN_PBKDF2_ITERATIONS,
-    SALT_LEN,
+    compute_session_verifier, derive_master_keys_2skd, derive_portable_argon2id,
+    derive_vault_subkeys, hmac_sha256, normalize_password, verify_session_password, DerivedKey,
+    KdfConfig, MasterKeys, VaultSubkeys, ARGON2_BACKUP_ITERATIONS, ARGON2_BACKUP_MEMORY_KIB,
+    ARGON2_BACKUP_PARALLELISM, DEFAULT_PBKDF2_ITERATIONS, KEY_LEN, MIN_PBKDF2_ITERATIONS, SALT_LEN,
 };
 pub use keyslot::{
     compute_audit_chain_mac, open_keyslot_frame, seal_keyslot_frame, KeyslotKind, KEYSLOT_FRAME_LEN,
@@ -47,3 +50,4 @@ pub use shamir::{
     reconstruct_secret_key, split_secret_key, split_with_coeffs, ShamirShare, MAX_SHARE_COUNT,
     MIN_SHARE_THRESHOLD,
 };
+pub use stream::{open_stream, seal_stream, STREAM_CHUNK_SIZE};

@@ -1,5 +1,7 @@
 //! Post-Quantum Hybrid Key Exchange (`ML-KEM-768` FIPS 203 + `X25519`) for QR device pairing and sync transport.
 
+use std::fmt;
+
 use ml_kem::{
     array::Array,
     kem::{Decapsulate, Encapsulate, Kem, KeyExport},
@@ -35,6 +37,12 @@ pub struct HybridPairingInitiator {
     x25519_pub: [u8; 32],
     mlkem_dk: DecapsulationKey,
     mlkem_ek_bytes: Vec<u8>,
+}
+
+impl fmt::Debug for HybridPairingInitiator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HybridPairingInitiator([REDACTED])")
+    }
 }
 
 struct Len32;
@@ -141,10 +149,10 @@ fn combine_hybrid_secrets(
     ikm.extend_from_slice(mlkem_ss);
 
     let prk = Salt::new(HKDF_SHA256, session_nonce).extract(&ikm);
-    let mut key_raw = Zeroizing::new([0u8; KEY_LEN]);
+    let mut key_raw = [0u8; KEY_LEN];
     prk.expand(&[b"otter:pq-pair-key"], Len32)
         .map_err(|_| CryptoError::OperationFailed)?
-        .fill(key_raw.as_mut())
+        .fill(&mut key_raw)
         .map_err(|_| CryptoError::OperationFailed)?;
 
     let mut sas_raw = [0u8; KEY_LEN];
@@ -153,5 +161,5 @@ fn combine_hybrid_secrets(
         .fill(&mut sas_raw)
         .map_err(|_| CryptoError::OperationFailed)?;
     let code = u32::from_be_bytes([sas_raw[0], sas_raw[1], sas_raw[2], sas_raw[3]]) % 1_000_000;
-    Ok((DerivedKey::from_bytes(*key_raw), format!("{code:06}")))
+    Ok((DerivedKey::from_bytes(key_raw)?, format!("{code:06}")))
 }

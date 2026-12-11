@@ -1,6 +1,7 @@
 //! `libsodium`-style guard-paged, mlocked, core-dump-excluded secret container (`GuardedSecret`).
 
 use std::{
+    fmt,
     ptr::{self, NonNull},
     sync::{
         atomic::{compiler_fence, Ordering},
@@ -35,6 +36,12 @@ pub struct GuardedSecret<const N: usize> {
 unsafe impl<const N: usize> Send for GuardedSecret<N> {}
 // SAFETY: Concurrent callers serialize through `access_lock` before reading the protected page.
 unsafe impl<const N: usize> Sync for GuardedSecret<N> {}
+
+impl<const N: usize> fmt::Debug for GuardedSecret<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GuardedSecret([REDACTED])")
+    }
+}
 
 impl<const N: usize> GuardedSecret<N> {
     /// Allocates a guarded page for `N` secret bytes, copies `secret` into it, wipes `secret`,

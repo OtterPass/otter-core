@@ -2,18 +2,18 @@ use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use otter_crypto::{
-    derive_master_keys_2skd, merkle_leaf_hash, opaque_client_login_start,
+    compute_session_verifier, derive_master_keys_2skd, merkle_leaf_hash, opaque_client_login_start,
     opaque_client_register_start, open_aes256_gcm_in_place, open_kc_aes256_gcm,
     reconstruct_secret_key, respond_hybrid_pairing, seal_aes256_gcm_in_place, seal_kc_aes256_gcm,
-    split_secret_key, verify_inclusion, DerivedKey, GuardedSecret, HybridPairingInitiator,
-    KdfConfig, MerkleTree, OpaqueServerKeypair, SecretKey,
+    split_secret_key, verify_inclusion, verify_session_password, DerivedKey, GuardedSecret,
+    HybridPairingInitiator, KdfConfig, MerkleTree, OpaqueServerKeypair, SecretKey,
 };
 
 fn bench_otter_crypto(c: &mut Criterion) {
     let sk = SecretKey::from_bytes([0x42; 16]);
     let ot1 = sk.to_ot1_stack();
     let salt = [0x11; 16];
-    let key = DerivedKey::from_bytes([0x7E; 32]);
+    let key = DerivedKey::from_bytes([0x7E; 32]).unwrap();
     let aad = b"otter:item:vault-1:item-1:1";
     let mut payload = vec![0xAB; 512];
     let nonce = seal_aes256_gcm_in_place(&key, &mut payload, aad).unwrap();
@@ -26,6 +26,18 @@ fn bench_otter_crypto(c: &mut Criterion) {
     let guarded = GuardedSecret::new(&mut raw_secret).unwrap();
     c.bench_function("guarded_secret_expose_read", |b| {
         b.iter(|| guarded.expose_read(|sec| black_box(sec[0])).unwrap());
+    });
+
+    let session_verifier = compute_session_verifier(&key, "otter-correct-horse-battery").unwrap();
+    c.bench_function("session_verify_password_fast_path", |b| {
+        b.iter(|| {
+            verify_session_password(
+                black_box(&key),
+                black_box(&session_verifier),
+                black_box("otter-correct-horse-battery"),
+            )
+            .unwrap()
+        });
     });
 
     let shares = split_secret_key(&sk, 3, 5).unwrap();
@@ -46,20 +58,20 @@ fn bench_otter_crypto(c: &mut Criterion) {
     });
 
     let leaves: Vec<[u8; 32]> = (0..1000)
-        .map(|i| merkle_leaf_hash(&key, format!("item-{i}").as_bytes(), 1, &[0x11; 16]))
+        .map(|i| merkle_leaf_hash(&key, format!("item-{i}").as_bytes(), 1, &[0x11; 16]).unwrap())
         .collect();
-    let tree = MerkleTree::build(&key, &leaves);
+    let tree = MerkleTree::build(&key, &leaves).unwrap();
     let root = tree.root();
     let proof = tree.prove_inclusion(512).unwrap();
     c.bench_function("blake3_merkle_build_1000_leaves", |b| {
-        b.iter(|| MerkleTree::build(black_box(&key), black_box(&leaves)));
+        b.iter(|| MerkleTree::build(black_box(&key), black_box(&leaves)).unwrap());
     });
     c.bench_function("blake3_merkle_verify_inclusion", |b| {
-        b.iter(|| verify_inclusion(black_box(&key), &root, &leaves[512], &proof));
+        b.iter(|| verify_inclusion(black_box(&key), &root, &leaves[512], &proof).unwrap());
     });
 
     let srv = OpaqueServerKeypair::generate();
-    let auth_root = DerivedKey::from_bytes([0x3C; 32]);
+    let auth_root = DerivedKey::from_bytes([0x3C; 32]).unwrap();
     let (reg_st, reg_req) = opaque_client_register_start(&auth_root).unwrap();
     let reg_resp = srv.start_registration(&reg_req, b"u1").unwrap();
     let (reg_up, _) = reg_st.finish(&auth_root, &reg_resp).unwrap();

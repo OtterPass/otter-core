@@ -1,6 +1,6 @@
 //! `OT1` 128-bit Secret Key codec using Crockford Base32 and a GF(32) Damm check symbol.
 
-use std::ops::Deref;
+use std::{fmt, ops::Deref};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
@@ -41,6 +41,12 @@ impl Zeroize for Ot1StackBuf {
     }
 }
 
+impl fmt::Debug for Ot1StackBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Ot1StackBuf([REDACTED])")
+    }
+}
+
 impl Drop for Ot1StackBuf {
     fn drop(&mut self) {
         self.zeroize();
@@ -48,8 +54,13 @@ impl Drop for Ot1StackBuf {
 }
 
 /// 128-bit client Secret Key protecting remote sync and external backups alongside Master Password.
-#[derive(Clone)]
 pub struct SecretKey([u8; SECRET_KEY_LEN]);
+
+impl fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretKey([REDACTED])")
+    }
+}
 
 impl SecretKey {
     /// Generates a fresh 128-bit Secret Key from the OS CSPRNG.
@@ -210,16 +221,25 @@ fn gf32_mul_2(v: u8) -> u8 {
     (shifted ^ mask) & 0x1F
 }
 
+/// Constant-time branchless Crockford Base32 character decode (`0-9, A-Z` excluding `U`; `O->0, I/L->1`).
+#[inline]
 pub(crate) fn decode_crockford(b: u8) -> Option<u8> {
-    let normalized = match b {
-        b'O' => b'0',
-        b'I' | b'L' => b'1',
-        other => other,
-    };
-    CROCKFORD_ALPHABET
-        .iter()
-        .position(|&c| c == normalized)
-        .map(|pos| pos as u8)
+    let mut val = 0u8;
+    let mut found = 0u8;
+    let is_o = u8::from(b == b'O');
+    let is_il = u8::from(b == b'I' || b == b'L');
+    let normalized = b ^ ((b ^ b'0') & is_o.wrapping_neg()) ^ ((b ^ b'1') & is_il.wrapping_neg());
+
+    for (idx, &cand) in CROCKFORD_ALPHABET.iter().enumerate() {
+        let eq = u8::from(normalized == cand).wrapping_neg();
+        val |= (idx as u8) & eq;
+        found |= eq;
+    }
+    if found != 0 {
+        Some(val)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

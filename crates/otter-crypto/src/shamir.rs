@@ -1,5 +1,7 @@
 //! Constant-time Shamir's Secret Sharing (`M-of-N`) over AES field `GF(256)` (`0x11B`).
 
+use std::fmt;
+
 use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -21,11 +23,20 @@ const SHARE_PAYLOAD_CHARS: usize = 28; // 28 * 5 = 140 bits (136 wire bits + 4 p
 const SHARE_TOTAL_BODY_CHARS: usize = SHARE_PAYLOAD_CHARS + 1; // + 1 GF(32) Damm check symbol
 const DAMM_SHARE_SEED: u8 = 0x15;
 
-#[derive(Clone)]
 pub struct ShamirShare {
     pub threshold: u8,
     pub index: u8, // 1..=16
     pub value: [u8; SECRET_KEY_LEN],
+}
+
+impl fmt::Debug for ShamirShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShamirShare")
+            .field("threshold", &self.threshold)
+            .field("index", &self.index)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl ShamirShare {

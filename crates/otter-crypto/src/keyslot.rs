@@ -98,19 +98,21 @@ pub fn compute_audit_chain_mac(
     timestamp_ms: u64,
     event_kind: &str,
     payload_digest: &[u8; KEY_LEN],
-) -> [u8; KEY_LEN] {
-    let signing_key = hmac::Key::new(hmac::HMAC_SHA256, merkle_integrity_key.as_bytes());
-    let mut ctx = hmac::Context::with_key(&signing_key);
-    ctx.update(b"otter:audit:");
-    ctx.update(prev_mac);
-    ctx.update(&sequence.to_be_bytes());
-    ctx.update(&timestamp_ms.to_be_bytes());
-    ctx.update(&(event_kind.len() as u32).to_be_bytes());
-    ctx.update(event_kind.as_bytes());
-    ctx.update(payload_digest);
-    let tag = ctx.sign();
+) -> Result<[u8; KEY_LEN], CryptoError> {
+    merkle_integrity_key.expose_read(|kb| {
+        let signing_key = hmac::Key::new(hmac::HMAC_SHA256, kb);
+        let mut ctx = hmac::Context::with_key(&signing_key);
+        ctx.update(b"otter:audit:");
+        ctx.update(prev_mac);
+        ctx.update(&sequence.to_be_bytes());
+        ctx.update(&timestamp_ms.to_be_bytes());
+        ctx.update(&(event_kind.len() as u32).to_be_bytes());
+        ctx.update(event_kind.as_bytes());
+        ctx.update(payload_digest);
+        let tag = ctx.sign();
 
-    let mut out = [0u8; KEY_LEN];
-    out.copy_from_slice(tag.as_ref());
-    out
+        let mut out = [0u8; KEY_LEN];
+        out.copy_from_slice(tag.as_ref());
+        out
+    })
 }
