@@ -7,6 +7,11 @@
 
 pub mod aead;
 pub mod error;
+#[cfg(feature = "fault-injection")]
+pub mod fault;
+#[cfg(not(feature = "fault-injection"))]
+#[path = "fault_stub.rs"]
+mod fault;
 pub mod guarded;
 pub mod kdf;
 pub mod keyslot;

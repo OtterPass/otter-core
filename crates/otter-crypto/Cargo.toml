@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Test-only syscall failure injection for the audited unsafe paths.
+fault-injection = []
+
 [dependencies]
 argon2.workspace = true
 blake3.workspace = true

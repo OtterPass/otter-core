@@ -11,7 +11,10 @@ use subtle::ConstantTimeEq;
 
 use crate::error::CryptoError;
 #[cfg(all(unix, not(miri)))]
-use crate::guarded::os_page_size;
+use crate::{
+    fault::{self, FaultPoint},
+    guarded::os_page_size,
+};
 
 /// Returns `true` if `a` and `b` are equal in constant time.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -47,6 +50,9 @@ impl LockedPageBuf {
                 len.checked_add(page_size - rem)
                     .ok_or(CryptoError::InvalidInput)?
             };
+            if fault::should_fail(FaultPoint::Mmap) {
+                return Err(CryptoError::OperationFailed);
+            }
             // SAFETY: Allocates page-aligned anonymous RW pages isolated from general heap/stack allocators.
             let raw = unsafe {
                 libc::mmap(
@@ -64,7 +70,9 @@ impl LockedPageBuf {
             let ptr = NonNull::new(raw.cast::<u8>()).ok_or(CryptoError::OperationFailed)?;
             // SAFETY: `ptr` owns `alloc_len` page-aligned bytes exclusively; mlock/madvise never touch neighboring allocations.
             unsafe {
-                let _ = libc::mlock(ptr.as_ptr().cast(), alloc_len);
+                if !fault::should_fail(FaultPoint::Mlock) {
+                    let _ = libc::mlock(ptr.as_ptr().cast(), alloc_len);
+                }
                 #[cfg(target_os = "linux")]
                 {
                     let _ = libc::madvise(ptr.as_ptr().cast(), alloc_len, libc::MADV_DONTDUMP);

@@ -78,6 +78,7 @@ plaintext, audit ledger.
 | Frozen vectors | `cargo test --test crypto_vectors` | Cross-platform byte drift |
 | Property tests | `cargo test --test proptest_crypto` | Malleability, binding, domain separation, subset recovery |
 | Hardening tests | `cargo test --test hardening` | Debug leaks, panic/poison, zeroization, malformed input, empty AAD |
+| Fault injection | `cargo test --features fault-injection --test fault_injection` | `mmap`/`mprotect`/`mlock` failure rollback and recovery |
 | Miri | `make miri` | Undefined behaviour in pure logic + fallback state machine |
 | ASan / TSan | `make sanitizers` | Heap misuse, data races in the guarded-secret path |
 | Fuzzing | `make fuzz`, nightly workflow | Parser panics and memory errors on arbitrary bytes |

@@ -47,6 +47,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+      - name: Syscall fault injection
+        run: >
+          cargo test -p otter-crypto --locked
+          --features fault-injection --test fault_injection
 
   msrv:
     name: test (MSRV 1.90)
