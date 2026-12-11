@@ -1,6 +1,6 @@
 # otter-core
 
-Shared zero-knowledge Rust workspace powering all OtterPass clients (`otter-android`, `otter-desktop`) and sync logic.
+Shared zero-knowledge Rust workspace powering all Otter clients and sync logic.
 
 ## Crates
 

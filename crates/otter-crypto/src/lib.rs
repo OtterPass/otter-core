@@ -94,7 +94,7 @@ pub fn derive_kek_2skd(
     let mut k_sk = Zeroizing::new([0u8; KEY_LEN]);
     let hk_sk = Hkdf::<Sha256>::new(Some(&sk_salt), secret_key.as_bytes());
     hk_sk
-        .expand(b"otterpass-v2-secret-key-v1", k_sk.as_mut())
+        .expand(b"otter:secret-key", k_sk.as_mut())
         .map_err(|_| CryptoError::OperationFailed)?;
 
     let mut combined = Zeroizing::new([0u8; KEY_LEN]);
@@ -105,7 +105,7 @@ pub fn derive_kek_2skd(
     let mut kek = [0u8; KEY_LEN];
     let hk_kek = Hkdf::<Sha256>::new(Some(kdf_salt), combined.as_ref());
     hk_kek
-        .expand(b"otterpass-v2-kek-v1", &mut kek)
+        .expand(b"otter:kek", &mut kek)
         .map_err(|_| CryptoError::OperationFailed)?;
 
     let _ = Hmac::<Sha256>::new_from_slice; // keep hmac linkage explicit for pbkdf2
@@ -185,14 +185,10 @@ mod tests {
         )
         .expect("kek derivation should succeed");
 
-        let sealed = seal_aes256_gcm(
-            &kek,
-            b"vault-dek-payload",
-            b"otter:v2:keyslot:vault-1:slot-1",
-        )
-        .expect("seal succeeds");
-        let opened = open_aes256_gcm(&kek, &sealed, b"otter:v2:keyslot:vault-1:slot-1")
-            .expect("open succeeds");
+        let sealed = seal_aes256_gcm(&kek, b"vault-dek-payload", b"otter:keyslot:vault-1:slot-1")
+            .expect("seal succeeds");
+        let opened =
+            open_aes256_gcm(&kek, &sealed, b"otter:keyslot:vault-1:slot-1").expect("open succeeds");
         assert_eq!(&*opened, b"vault-dek-payload");
 
         let wrong_sk = SecretKey::from_bytes([0x99; SECRET_KEY_LEN]);
@@ -205,6 +201,6 @@ mod tests {
             cfg,
         )
         .expect("wrong sk still derives independent key");
-        assert!(open_aes256_gcm(&wrong_kek, &sealed, b"otter:v2:keyslot:vault-1:slot-1").is_err());
+        assert!(open_aes256_gcm(&wrong_kek, &sealed, b"otter:keyslot:vault-1:slot-1").is_err());
     }
 }
