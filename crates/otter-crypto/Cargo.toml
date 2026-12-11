@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 libc.workspace = true
+ml-kem.workspace = true
 ring.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
@@ -13,6 +14,12 @@ unicode-normalization.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 hex.workspace = true
+proptest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[[bench]]
+name = "crypto_bench"
+harness = false

@@ -1,5 +1,13 @@
 {
   "aad": "otter:keyslot:vault-01945000-0000-7000-8000-000000000001:slot-01945000-0000-7000-8000-000000000002",
+  "audit_chain": {
+    "event_kind": "Unlock",
+    "expected_mac_hex": "5184d853b6555c2f93f7c364949157786ec554dfda37ab0629d3550b49ad60e0",
+    "payload_digest_hex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "prev_mac_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+    "sequence": 1,
+    "timestamp_ms": 1796980000000
+  },
   "ciphertext_hex": "d14c1f5bf4cdbf3585cac56b819935838a43a5304122d1f907306307c81647cf8203e522b4d2ad00f37a3b4dc7028a7d",
   "nonce_hex": "0102030405060708090a0b0c",
   "plaintext_hex": "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e",

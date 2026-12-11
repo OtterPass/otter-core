@@ -1,0 +1,33 @@
+{
+  "coeffs_hex": "05162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f20314",
+  "secret_key_ot1": "OT1-008J4C-T4ANK7-F24SNA-XWSQFE-ZWP",
+  "share_count": 5,
+  "shares": [
+    {
+      "index": 1,
+      "ot1s": "OT1S-40822C-J3AHJQ-D1WRN6-XAQZ6D-3VQG0",
+      "value_hex": "102132435465768798a9baabfccd1eef"
+    },
+    {
+      "index": 2,
+      "ot1s": "OT1S-45FABC-3RN594-F2EB60-JMVQ77-3YKGH",
+      "value_hex": "5ea5b078a9524789cb30254ddce71fa7"
+    },
+    {
+      "index": 3,
+      "ot1s": "OT1S-4979B8-08Q5H5-EYEV00-TNVV7Q-XYVGA",
+      "value_hex": "4e95a008b9625779db00355decf7efb7"
+    },
+    {
+      "index": 4,
+      "ot1s": "OT1S-4DFHZR-SZKKE2-114SV4-JKJDY1-7YT0F",
+      "value_hex": "5f1fe33f9cdc208499d9253937c13fb4"
+    },
+    {
+      "index": 5,
+      "ot1s": "OT1S-4H7JZW-TFHKP3-0X49X4-TJJ1YH-SYJ0N",
+      "value_hex": "4f2ff34f8cec307489e9352907d1cfa4"
+    }
+  ],
+  "threshold": 3
+}

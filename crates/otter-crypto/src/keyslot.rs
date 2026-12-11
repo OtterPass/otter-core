@@ -1,0 +1,116 @@
+//! Fixed-size padded keyslot envelopes (duress-indistinguishable) and tamper-evident HMAC audit chaining.
+
+use ring::{
+    hmac,
+    rand::{SecureRandom, SystemRandom},
+};
+use zeroize::Zeroizing;
+
+use crate::{
+    aead::{open_aes256_gcm, seal_aes256_gcm, SealedBox},
+    error::CryptoError,
+    kdf::{DerivedKey, KEY_LEN},
+};
+
+/// Constant plaintext size for every keyslot frame (`slot_kind + flags + payload_len + payload + CSPRNG padding`).
+pub const KEYSLOT_FRAME_LEN: usize = 512;
+const KEYSLOT_HEADER_LEN: usize = 4;
+const MAX_KEYSLOT_PAYLOAD_LEN: usize = KEYSLOT_FRAME_LEN - KEYSLOT_HEADER_LEN;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KeyslotKind {
+    Primary2Skd = 1,
+    BiometricHardware = 2,
+    Fido2HmacSecret = 3,
+    DuressDecoy = 4,
+}
+
+impl KeyslotKind {
+    fn from_u8(val: u8) -> Result<Self, CryptoError> {
+        match val {
+            1 => Ok(Self::Primary2Skd),
+            2 => Ok(Self::BiometricHardware),
+            3 => Ok(Self::Fido2HmacSecret),
+            4 => Ok(Self::DuressDecoy),
+            _ => Err(CryptoError::InvalidInput),
+        }
+    }
+}
+
+/// Seals a `DEK` / secret payload into an indistinguishable fixed-512-byte padded AEAD frame.
+pub fn seal_keyslot_frame(
+    wrapping_key: &DerivedKey,
+    kind: KeyslotKind,
+    flags: u8,
+    payload: &[u8],
+    aad: &[u8],
+) -> Result<SealedBox, CryptoError> {
+    if payload.len() > MAX_KEYSLOT_PAYLOAD_LEN {
+        return Err(CryptoError::InvalidInput);
+    }
+
+    let mut frame = Zeroizing::new([0u8; KEYSLOT_FRAME_LEN]);
+    SystemRandom::new()
+        .fill(frame.as_mut())
+        .map_err(|_| CryptoError::OperationFailed)?;
+
+    frame[0] = kind as u8;
+    frame[1] = flags;
+    let len_be = (payload.len() as u16).to_be_bytes();
+    frame[2] = len_be[0];
+    frame[3] = len_be[1];
+    frame[KEYSLOT_HEADER_LEN..KEYSLOT_HEADER_LEN + payload.len()].copy_from_slice(payload);
+
+    seal_aes256_gcm(wrapping_key, frame.as_ref(), aad)
+}
+
+/// Opens a fixed-size keyslot frame, returning `(kind, flags, payload)`.
+pub fn open_keyslot_frame(
+    wrapping_key: &DerivedKey,
+    sealed: &SealedBox,
+    aad: &[u8],
+) -> Result<(KeyslotKind, u8, Zeroizing<Vec<u8>>), CryptoError> {
+    let frame = open_aes256_gcm(wrapping_key, sealed, aad)?;
+    if frame.len() != KEYSLOT_FRAME_LEN {
+        return Err(CryptoError::OperationFailed);
+    }
+
+    let kind = KeyslotKind::from_u8(frame[0])?;
+    let flags = frame[1];
+    let payload_len = usize::from(u16::from_be_bytes([frame[2], frame[3]]));
+    if payload_len > MAX_KEYSLOT_PAYLOAD_LEN {
+        return Err(CryptoError::OperationFailed);
+    }
+
+    Ok((
+        kind,
+        flags,
+        Zeroizing::new(frame[KEYSLOT_HEADER_LEN..KEYSLOT_HEADER_LEN + payload_len].to_vec()),
+    ))
+}
+
+/// Computes the next HMAC-chained audit log tag anchored by `MerkleIntegrityKey`.
+pub fn compute_audit_chain_mac(
+    merkle_integrity_key: &DerivedKey,
+    prev_mac: &[u8; KEY_LEN],
+    sequence: u64,
+    timestamp_ms: u64,
+    event_kind: &str,
+    payload_digest: &[u8; KEY_LEN],
+) -> [u8; KEY_LEN] {
+    let signing_key = hmac::Key::new(hmac::HMAC_SHA256, merkle_integrity_key.as_bytes());
+    let mut ctx = hmac::Context::with_key(&signing_key);
+    ctx.update(b"otter:audit:");
+    ctx.update(prev_mac);
+    ctx.update(&sequence.to_be_bytes());
+    ctx.update(&timestamp_ms.to_be_bytes());
+    ctx.update(&(event_kind.len() as u32).to_be_bytes());
+    ctx.update(event_kind.as_bytes());
+    ctx.update(payload_digest);
+    let tag = ctx.sign();
+
+    let mut out = [0u8; KEY_LEN];
+    out.copy_from_slice(tag.as_ref());
+    out
+}

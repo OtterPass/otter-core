@@ -65,6 +65,7 @@ pub struct VaultSubkeys {
     pub item_seal_key: DerivedKey,
     pub merkle_integrity_key: DerivedKey,
     pub reuse_audit_key: DerivedKey,
+    pub session_verify_key: DerivedKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +166,7 @@ pub fn derive_vault_subkeys(dek: &DerivedKey) -> Result<VaultSubkeys, CryptoErro
         item_seal_key: expand_prk(&prk, b"otter:item-seal")?,
         merkle_integrity_key: expand_prk(&prk, b"otter:merkle-mac")?,
         reuse_audit_key: expand_prk(&prk, b"otter:reuse-hmac")?,
+        session_verify_key: expand_prk(&prk, b"otter:session-verify")?,
     })
 }
 
