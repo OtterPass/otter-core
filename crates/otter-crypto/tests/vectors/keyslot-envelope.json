@@ -1,0 +1,8 @@
+{
+  "aad": "otter:keyslot:vault-01945000-0000-7000-8000-000000000001:slot-01945000-0000-7000-8000-000000000002",
+  "ciphertext_hex": "d14c1f5bf4cdbf3585cac56b819935838a43a5304122d1f907306307c81647cf8203e522b4d2ad00f37a3b4dc7028a7d",
+  "nonce_hex": "0102030405060708090a0b0c",
+  "plaintext_hex": "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e",
+  "reuse_hmac_hex": "e26f44b2ddc635b39cc98caa3fc1ab1be68f0b3320f30ed173439807f5e3a2e5",
+  "reuse_input": "sample-secret-value"
+}

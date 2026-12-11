@@ -1,0 +1,20 @@
+{
+  "dek_hex": "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e",
+  "expected": {
+    "local_db_key_hex": "62c5ea9aaef1cc4e515b9bc7c2fff5ec61b2cae870c1fb09533f57f001bca084",
+    "muk_hex": "98bb5891e338d8bab2dafd96e0277552de2aae31a7d08b7ba420d043a86246bd",
+    "sync_auth_root_hex": "cee72022d3e2966a807378aee204adc398639b31117792ba6879571f1ff09307"
+  },
+  "kdf_salt_hex": "102030405060708090a0b0c0d0e0f001",
+  "keyslot_id": "slot-01945000-0000-7000-8000-000000000002",
+  "password_nfkc_composed": "otter-café-correct-horse",
+  "password_nfkc_decomposed": "otter-café-correct-horse",
+  "pbkdf2_iterations": 650000,
+  "secret_key_ot1": "OT1-008J4C-T4ANK7-F24SNA-XWSQFE-ZWR",
+  "vault_id": "vault-01945000-0000-7000-8000-000000000001",
+  "vault_subkeys": {
+    "item_seal_key_hex": "c51f0135064ee46c58d6c09764ca57e98472b15c09db54f9c1103d32686355f4",
+    "merkle_integrity_key_hex": "0809c2a58bb751b32998959d7f052f4faf6a16e252f7ff829f015a4c1838d2b5",
+    "reuse_audit_key_hex": "f67d21cc5738d0e34045cf7fb9b71659cfddee462d0e32dcf0afcd121a393cc7"
+  }
+}
