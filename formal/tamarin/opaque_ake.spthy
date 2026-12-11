@@ -1,0 +1,182 @@
+/*
+ * Otter OPAQUE (RFC 9807) authentication model.
+ *
+ * Scope and abstraction
+ * ---------------------
+ * The OPRF is modelled as an ideal aPAKE pre-shared secret `rw`: the client
+ * derives it at registration from its password, and the server stores only an
+ * envelope containing the client key material bound to `rw`. The model proves
+ * the *AKE and enrollment* layer - TripleDH session-key secrecy, forward
+ * secrecy, mutual authentication, and password-record privacy. It does not
+ * prove the OPRF construction itself; that is the subject of the RFC and its
+ * proofs.
+ *
+ * The envelope is a free constructor `env(c, spk, rw)`: the client can only
+ * accept an envelope bound to its own static key and its own password-derived
+ * rw. No symmetric-decryption equation is needed for the AKE analysis.
+ *
+ * TripleDH:
+ *   ss = < g^(x*y), g^(x*s), g^(y*c) >
+ *   k  = key(ss, <"otter:session", g^x, g^y, g^c>)
+ * where x,y are ephemerals, s is the server static key, c is the client static
+ * key recovered from the envelope with the randomized password. `key/2` is a
+ * perfect one-way hash abstraction of SHA-512/HKDF.
+ */
+
+theory OtterOpaque
+begin
+
+builtins: diffie-hellman, hashing
+
+functions:
+    env/3,
+    key/2
+
+rule Server_Setup:
+    [ Fr(~s) ]
+    -->
+    [ !ServerLT(~s), Out(g^~s) ]
+
+/*
+ * Enrollment. The client receives the server's published static key, seals
+ * its own static key and the server key into the envelope with rw, and sends
+ * <client_pk, envelope>. The server never sees the password or rw.
+ */
+rule Client_Register:
+    [ In(spk)
+    , Fr(~pw)
+    , Fr(~c)
+    ]
+    --[ SecretPW(~pw), Registered(g^~c) ]->
+    [ Out(<'otter:register', g^~c,
+           env(~c, spk, h(<~pw, 'otter:oprf'>))>)
+    , !ClientKeys(~pw, ~c, spk)
+    ]
+
+rule Server_Register:
+    [ In(<'otter:register', cpk, e>) ]
+    --[ ServerRecord(cpk) ]->
+    [ !Record(cpk, e) ]
+
+/* Client flight 1: request with a fresh ephemeral. */
+rule Client_Login_Start:
+    [ !ClientKeys(pw, c, spk)
+    , Fr(~x)
+    ]
+    --[ ClientStarted(g^c) ]->
+    [ Out(<'otter:login', g^~x>)
+    , !ClientSession(pw, c, spk, ~x)
+    ]
+
+/*
+ * Client flight 2: verify the envelope binding and the server MAC, then
+ * answer with the client MAC. The `In` patterns are the verification: only
+ * the exact envelope and MAC over the transcript-derived key can unify.
+ */
+rule Client_Login_Finish:
+    [ !ClientKeys(pw, c, spk)
+    , !ClientSession(pw, c, spk, x)
+    , In(<g^y,
+          env(c, spk, h(<pw, 'otter:oprf'>)),
+          h(<key(<g^(x * y), spk^x, g^(y * c)>,
+                  <'otter:session', g^x, g^y, g^c>),
+             'otter:server-mac'>)>)
+    ]
+    --[ ClientAuth(g^c,
+                   key(<g^(x * y), spk^x, g^(y * c)>,
+                       <'otter:session', g^x, g^y, g^c>))
+      , Secret(key(<g^(x * y), spk^x, g^(y * c)>,
+                   <'otter:session', g^x, g^y, g^c>))
+      , SessionKey(key(<g^(x * y), spk^x, g^(y * c)>,
+                       <'otter:session', g^x, g^y, g^c>))
+      ]->
+    [ Out(h(<key(<g^(x * y), spk^x, g^(y * c)>,
+                 <'otter:session', g^x, g^y, g^c>),
+              'otter:client-mac'>)) ]
+
+/*
+ * Server flight 1: answer with its ephemeral, the stored envelope, and a MAC
+ * under the TripleDH session key.
+ */
+rule Server_Login_Start:
+    [ !Record(cpk, e)
+    , !ServerLT(s)
+    , Fr(~y)
+    , In(<'otter:login', g^x>)
+    ]
+    --[ ServerStarted(cpk,
+                      key(<g^(x * ~y), g^(x * s), cpk^~y>,
+                          <'otter:session', g^x, g^~y, cpk>))
+      ]->
+    [ Out(<g^~y, e,
+           h(<key(<g^(x * ~y), g^(x * s), cpk^~y>,
+                  <'otter:session', g^x, g^~y, cpk>),
+              'otter:server-mac'>)>)
+    , !ServerSession(cpk, x, ~y, e)
+    ]
+
+/* Server flight 2: verify the client MAC. */
+rule Server_Login_Finish:
+    [ !ServerSession(cpk, x, y, e)
+    , In(h(<key(<g^(x * y), g^(x * s), cpk^y>,
+                <'otter:session', g^x, g^y, cpk>),
+             'otter:client-mac'>))
+    , !ServerLT(s)
+    ]
+    --[ ServerAuth(cpk,
+                   key(<g^(x * y), g^(x * s), cpk^y>,
+                       <'otter:session', g^x, g^y, cpk>))
+      ]->
+    [ Out('otter:login-ok') ]
+
+/* ---------------------------------------------------------------- reveals */
+
+rule Reveal_ServerLT:
+    [ !ServerLT(s) ] --[ RevealServerLT() ]-> [ Out(s) ]
+
+rule Reveal_ClientLT:
+    [ !ClientKeys(pw, c, spk) ] --[ RevealClientLT() ]-> [ Out(c) ]
+
+rule Reveal_PW:
+    [ !ClientKeys(pw, c, spk) ] --[ RevealPW() ]-> [ Out(pw) ]
+
+/* ---------------------------------------------------------------- lemmas */
+
+lemma session_key_secrecy:
+    "All k #i.
+        Secret(k) @ i
+        & not (Ex #r. RevealServerLT() @ r)
+        & not (Ex #r. RevealClientLT() @ r)
+        & not (Ex #r. RevealPW() @ r)
+        ==> not (Ex #j. K(k) @ j)"
+
+/* Past sessions stay secret when long-term keys leak afterwards. */
+lemma forward_secrecy:
+    "All k #i #r1 #r2.
+        Secret(k) @ i
+        & RevealServerLT() @ r1
+        & RevealClientLT() @ r2
+        & #i < #r1
+        & #i < #r2
+        ==> not (Ex #j. K(k) @ j)"
+
+/* The client is authenticated to the server. */
+lemma server_authentication:
+    "All cpk k #i.
+        ServerAuth(cpk, k) @ i
+        ==> (Ex #j. ClientAuth(cpk, k) @ j & #j < #i)"
+
+/* The server is authenticated to the client. */
+lemma client_authentication:
+    "All cpk k #i.
+        ClientAuth(cpk, k) @ i
+        ==> (Ex #j. ServerStarted(cpk, k) @ j & #j < #i)"
+
+/* The server record never exposes the password. */
+lemma password_record_privacy:
+    "All pw #i.
+        SecretPW(pw) @ i
+        & not (Ex #r. RevealPW() @ r)
+        ==> not (Ex #j. K(pw) @ j)"
+
+end

@@ -2,7 +2,7 @@
 CARGO ?= cargo +stable
 NIGHTLY ?= cargo +nightly
 
-.PHONY: verify fmt clippy test msrv docs miri sanitizers fuzz coverage mutants audit deny formal clean
+.PHONY: verify fmt clippy test msrv docs miri sanitizers fuzz coverage mutants audit deny formal tla tamarin clean
 
 verify: fmt clippy test docs miri
 
@@ -53,8 +53,13 @@ audit:
 deny:
 	$(CARGO) deny check
 
-formal:
+formal: tla tamarin
+
+tla:
 	cd formal && ./run-tlc.sh
+
+tamarin:
+	cd formal && ./run-tamarin.sh
 
 clean:
 	cargo clean

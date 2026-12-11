@@ -1,0 +1,141 @@
+/*
+ * Otter 2SKD unlock model.
+ *
+ * Models the master-key derivation and fixed-padding keyslot from
+ * specs/01-cryptography.md sections 3-4:
+ *
+ *   k_pw   = PBKDF2-HMAC-SHA256(password, kdf_salt)
+ *   k_sk   = HKDF-SHA256(secret_key, vault_uuid || keyslot_id, "otter:secret-key")
+ *   master = HKDF-SHA256(k_pw XOR k_sk, kdf_salt, "otter:master-seed")
+ *   MUK    = HKDF-Expand(master, "otter:muk")
+ *   DEK    = random 256-bit vault key, sealed under MUK
+ *
+ * `muk5` and `sync5` are perfect one-way abstractions of the full composition.
+ * Declaring them as distinct free functions captures the two properties the
+ * design depends on: (a) both the password factor and the secret-key factor
+ * are required, and (b) the MUK and SyncAuthRoot derivations are domain
+ * separated. The PBKDF2 work factor and the real password's low entropy live
+ * outside the symbolic model; see `formal/README.md`.
+ */
+
+theory Otter2SKD
+begin
+
+builtins: hashing
+
+functions:
+    muk5/5,
+    sync5/5,
+    senc/2,
+    sdec/2
+
+equations:
+    sdec(senc(m, k), k) = m
+
+/* Vault initialisation: both factors are created, the DEK is sealed. */
+rule Register:
+    [ Fr(~sk)
+    , Fr(~pw)
+    , Fr(~pw_salt)
+    , Fr(~vault_salt)
+    , Fr(~kdf_salt)
+    , Fr(~dek)
+    ]
+    --[ Secret(~dek)
+      , SecretSK(~sk)
+      , SecretPW(~pw)
+      , SecretMUK(muk5(~pw, ~pw_salt, ~sk, ~vault_salt, ~kdf_salt))
+      , SecretSync(sync5(~pw, ~pw_salt, ~sk, ~vault_salt, ~kdf_salt))
+      ]->
+    [ !SecretKey(~sk)
+    , !Credential(~pw, ~pw_salt)
+    , !Vault(~vault_salt, ~kdf_salt, ~dek,
+             muk5(~pw, ~pw_salt, ~sk, ~vault_salt, ~kdf_salt),
+             sync5(~pw, ~pw_salt, ~sk, ~vault_salt, ~kdf_salt))
+    , Out(senc(~dek, muk5(~pw, ~pw_salt, ~sk, ~vault_salt, ~kdf_salt)))
+    ]
+
+/* Normal unlock: the keyslot decrypts only with the exact MUK. */
+rule Unlock:
+    [ !SecretKey(sk)
+    , !Credential(pw, pw_salt)
+    , !Vault(vault_salt, kdf_salt, dek, muk, sync)
+    , In(senc(dek, muk))
+    ]
+    --[ Unlocked(dek) ]->
+    [ Out(senc('otter:session-payload', dek)) ]
+
+/* Ordinary use of the unlocked DEK; the key itself never leaves the device. */
+rule Use_DEK:
+    [ !Vault(vault_salt, kdf_salt, dek, muk, sync) ]
+    --[ Used(dek) ]->
+    [ Out(senc('otter:vault-item', dek)) ]
+
+/* The OPAQUE auth root is deliberately released to the sync service. */
+rule Reveal_SyncAuth:
+    [ !Vault(vault_salt, kdf_salt, dek, muk, sync) ]
+    --[ RevealSync() ]->
+    [ Out(sync) ]
+
+/* Compromise models. */
+rule Reveal_SecretKey:
+    [ !SecretKey(sk) ]
+    --[ RevealSK() ]->
+    [ Out(sk) ]
+
+rule Reveal_Password:
+    [ !Credential(pw, pw_salt) ]
+    --[ RevealPW() ]->
+    [ Out(pw), Out(pw_salt) ]
+
+/* ---------------------------------------------------------------- lemmas */
+
+lemma DEK_secrecy:
+    "All dek #i.
+        Secret(dek) @ i
+        & not (Ex #a. RevealSK() @ a)
+        & not (Ex #a. RevealPW() @ a)
+        & not (Ex #a. RevealSync() @ a)
+        ==> not (Ex #j. K(dek) @ j)"
+
+/* Password compromise alone must not open the vault. */
+lemma DEK_secrecy_password_revealed:
+    "All dek #i #r.
+        Secret(dek) @ i
+        & RevealPW() @ r
+        & not (Ex #a. RevealSK() @ a)
+        ==> not (Ex #j. K(dek) @ j)"
+
+/* Secret-key compromise alone must not open the vault without guessing pw. */
+lemma DEK_secrecy_secret_key_revealed:
+    "All dek #i #r.
+        Secret(dek) @ i
+        & RevealSK() @ r
+        & not (Ex #a. RevealPW() @ a)
+        ==> not (Ex #j. K(dek) @ j)"
+
+/* Releasing SyncAuthRoot must not release the MUK or the DEK. */
+lemma DEK_secrecy_sync_auth_revealed:
+    "All dek #i #r.
+        Secret(dek) @ i
+        & RevealSync() @ r
+        & not (Ex #a. RevealSK() @ a)
+        & not (Ex #a. RevealPW() @ a)
+        ==> not (Ex #j. K(dek) @ j)"
+
+/* The MUK is never derivable while both factors stay private. */
+lemma MUK_secrecy:
+    "All muk #i.
+        SecretMUK(muk) @ i
+        & not (Ex #a. RevealSK() @ a)
+        & not (Ex #a. RevealPW() @ a)
+        ==> not (Ex #j. K(muk) @ j)"
+
+/* The two domain-separated roots are distinct terms. */
+lemma MUK_and_SyncAuth_are_distinct:
+    "All muk sync #i.
+        SecretMUK(muk) @ i
+        & SecretSync(sync) @ i
+        ==> not (muk = sync)"
+
+end

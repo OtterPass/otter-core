@@ -85,6 +85,8 @@ plaintext, audit ledger.
 | Mutation testing | weekly `cargo-mutants` | Tests that do not actually constrain the code |
 | Coverage | CI `--fail-under-lines 80` | Unexercised error paths |
 | Timing harness | `cargo test --release --test timing` (ignored by default) | Large secret-dependent timing deltas |
+| TLA+ sync model | `make tla` | Client rollback, forked views, lost writes, convergence |
+| Tamarin 2SKD model | `make tamarin` | Two-factor isolation, SyncAuthRoot domain separation |
 | rustfmt / clippy / rustdoc | `make verify` | Style, lint, and documentation drift |
 
 ### 4. Supply-chain layer
@@ -107,8 +109,10 @@ plaintext, audit ledger.
 3. **Panic policy.** The default release profile unwinds; only the `hardened` profile
    aborts. FFI callers must be prepared for panics until the FFI layer installs an
    unwind barrier.
-4. **Formal models trail the implementation.** Tamarin/TLA+ models describe the
-   protocol design; they do not prove the Rust code matches them.
+4. **Formal models trail the implementation.** The TLA+ sync model and the Tamarin
+   2SKD model are machine-checked; the OPAQUE and PQ Tamarin models are written and
+   parse but their full proofs are pending a supported Tamarin/Maude environment in
+   CI. No model is connected to the Rust code by a refinement proof.
 5. **Mutation score is currently informational.** The weekly job is advisory until a
    baseline score is established.
 
