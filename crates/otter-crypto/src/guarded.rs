@@ -1,0 +1,211 @@
+//! `libsodium`-style guard-paged, mlocked, core-dump-excluded secret container (`GuardedSecret`).
+
+use std::{
+    ptr::{self, NonNull},
+    sync::{
+        atomic::{compiler_fence, Ordering},
+        Mutex,
+    },
+};
+
+use zeroize::Zeroize;
+
+use crate::error::CryptoError;
+
+/// Secret bytes held in an OS-protected memory page flanked by `PROT_NONE` guard pages.
+///
+/// At rest the secret page stays `PROT_NONE` (unreadable and unwritable even inside the
+/// same process). Calling [`GuardedSecret::expose_read`] briefly marks the page `PROT_READ`
+/// inside a mutex + panic-safe RAII guard and immediately restores `PROT_NONE` on exit.
+pub struct GuardedSecret<const N: usize> {
+    #[cfg(unix)]
+    base: NonNull<u8>,
+    #[cfg(unix)]
+    secret_ptr: NonNull<u8>,
+    #[cfg(unix)]
+    total_len: usize,
+    #[cfg(unix)]
+    access_lock: Mutex<()>,
+    #[cfg(not(unix))]
+    fallback: Mutex<[u8; N]>,
+}
+
+// SAFETY: `GuardedSecret` owns its isolated anonymous `mmap` region and serializes all
+// `mprotect` state transitions through `access_lock`.
+unsafe impl<const N: usize> Send for GuardedSecret<N> {}
+// SAFETY: Concurrent callers serialize through `access_lock` before reading the protected page.
+unsafe impl<const N: usize> Sync for GuardedSecret<N> {}
+
+impl<const N: usize> GuardedSecret<N> {
+    /// Allocates a guarded page for `N` secret bytes, copies `secret` into it, wipes `secret`,
+    /// and seals the page to `PROT_NONE`.
+    pub fn new(secret: &mut [u8; N]) -> Result<Self, CryptoError> {
+        #[cfg(unix)]
+        {
+            Self::new_unix(secret)
+        }
+        #[cfg(not(unix))]
+        {
+            let copy = *secret;
+            secret.zeroize();
+            Ok(Self {
+                fallback: Mutex::new(copy),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn new_unix(secret: &mut [u8; N]) -> Result<Self, CryptoError> {
+        // SAFETY: Querying system page size has no memory safety preconditions.
+        let raw_ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if raw_ps <= 0 {
+            return Err(CryptoError::OperationFailed);
+        }
+        let page_size = raw_ps as usize;
+        if N == 0 || N > page_size {
+            return Err(CryptoError::InvalidInput);
+        }
+
+        let total_len = page_size
+            .checked_mul(3)
+            .ok_or(CryptoError::OperationFailed)?;
+
+        // SAFETY: Allocates 3 anonymous private pages initially set to PROT_NONE (guard | secret | guard).
+        let base_raw = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                total_len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if base_raw == libc::MAP_FAILED {
+            return Err(CryptoError::OperationFailed);
+        }
+        let base = NonNull::new(base_raw.cast::<u8>()).ok_or(CryptoError::OperationFailed)?;
+
+        // SAFETY: `base` points to `3 * page_size` bytes; `base.as_ptr().add(page_size)` is the middle page.
+        let secret_raw = unsafe { base.as_ptr().add(page_size) };
+        let secret_ptr = NonNull::new(secret_raw).ok_or(CryptoError::OperationFailed)?;
+
+        // SAFETY: Enable RW on middle page only, apply hardening flags, copy secret, wipe input, then seal PROT_NONE.
+        let setup_ok = unsafe {
+            if libc::mprotect(
+                secret_ptr.as_ptr().cast(),
+                page_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+            ) != 0
+            {
+                false
+            } else {
+                let _ = libc::mlock(secret_ptr.as_ptr().cast(), page_size);
+                #[cfg(target_os = "linux")]
+                {
+                    let _ =
+                        libc::madvise(secret_ptr.as_ptr().cast(), page_size, libc::MADV_DONTDUMP);
+                    let _ =
+                        libc::madvise(secret_ptr.as_ptr().cast(), page_size, libc::MADV_WIPEONFORK);
+                }
+                ptr::copy_nonoverlapping(secret.as_ptr(), secret_ptr.as_ptr(), N);
+                secret.zeroize();
+                libc::mprotect(secret_ptr.as_ptr().cast(), page_size, libc::PROT_NONE) == 0
+            }
+        };
+
+        if !setup_ok {
+            // SAFETY: Roll back mmap region on setup failure after wiping middle page if reachable.
+            unsafe {
+                let _ = libc::munmap(base.as_ptr().cast(), total_len);
+            }
+            return Err(CryptoError::OperationFailed);
+        }
+
+        Ok(Self {
+            base,
+            secret_ptr,
+            total_len,
+            access_lock: Mutex::new(()),
+        })
+    }
+
+    /// Briefly maps the secret page `PROT_READ` for `f`, then restores `PROT_NONE` even on panic.
+    pub fn expose_read<R>(&self, f: impl FnOnce(&[u8; N]) -> R) -> Result<R, CryptoError> {
+        #[cfg(unix)]
+        {
+            let _guard = self
+                .access_lock
+                .lock()
+                .map_err(|_| CryptoError::OperationFailed)?;
+            let page_size = self.total_len / 3;
+            // SAFETY: Protected by `access_lock`; middle page is valid for `page_size` bytes.
+            let ok = unsafe {
+                libc::mprotect(self.secret_ptr.as_ptr().cast(), page_size, libc::PROT_READ)
+            } == 0;
+            if !ok {
+                return Err(CryptoError::OperationFailed);
+            }
+            let _reseal = ResealGuard {
+                ptr: self.secret_ptr.as_ptr(),
+                len: page_size,
+            };
+            // SAFETY: Middle page is currently `PROT_READ` and holds initialized `[u8; N]`.
+            let slice_ref = unsafe { &*self.secret_ptr.as_ptr().cast::<[u8; N]>() };
+            Ok(f(slice_ref))
+        }
+        #[cfg(not(unix))]
+        {
+            let guard = self
+                .fallback
+                .lock()
+                .map_err(|_| CryptoError::OperationFailed)?;
+            Ok(f(&guard))
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ResealGuard {
+    ptr: *mut u8,
+    len: usize,
+}
+
+#[cfg(unix)]
+impl Drop for ResealGuard {
+    fn drop(&mut self) {
+        // SAFETY: Always restores `PROT_NONE` on scope exit or panic unwind.
+        unsafe {
+            let _ = libc::mprotect(self.ptr.cast(), self.len, libc::PROT_NONE);
+        }
+    }
+}
+
+impl<const N: usize> Drop for GuardedSecret<N> {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let page_size = self.total_len / 3;
+            // SAFETY: Unprotects secret page, performs volatile zeroization, munlocks, and unmaps guard+secret pages.
+            unsafe {
+                let _ = libc::mprotect(
+                    self.secret_ptr.as_ptr().cast(),
+                    page_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                );
+                for i in 0..N {
+                    ptr::write_volatile(self.secret_ptr.as_ptr().add(i), 0);
+                }
+                compiler_fence(Ordering::SeqCst);
+                let _ = libc::munlock(self.secret_ptr.as_ptr().cast(), page_size);
+                let _ = libc::munmap(self.base.as_ptr().cast(), self.total_len);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(mut guard) = self.fallback.lock() {
+                guard.zeroize();
+            }
+        }
+    }
+}

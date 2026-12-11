@@ -1,4 +1,4 @@
-//! Authenticated encryption (`AES-256-GCM`) via `ring` with mandatory domain-separated AAD.
+//! Authenticated encryption (`AES-256-GCM`), zero-alloc in-place sealing, and Key-Committing `KC-AES-256-GCM`.
 
 use ring::{
     aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM},
@@ -6,13 +6,22 @@ use ring::{
 };
 use zeroize::Zeroizing;
 
-use crate::{error::CryptoError, kdf::DerivedKey};
+use crate::{error::CryptoError, kdf::DerivedKey, memory::ct_eq};
 
 pub const NONCE_LEN: usize = 12;
+pub const COMMITMENT_LEN: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedBox {
     pub nonce: [u8; NONCE_LEN],
+    pub ciphertext: Vec<u8>,
+}
+
+/// Key-committing `AES-256-GCM` box immune to Invisible Salamanders multi-key ciphertext attacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedSealedBox {
+    pub nonce: [u8; NONCE_LEN],
+    pub commitment: [u8; COMMITMENT_LEN],
     pub ciphertext: Vec<u8>,
 }
 
@@ -36,26 +45,47 @@ pub fn seal_aes256_gcm_with_nonce(
     aad: &[u8],
     nonce_bytes: [u8; NONCE_LEN],
 ) -> Result<SealedBox, CryptoError> {
+    let mut buffer = plaintext.to_vec();
+    seal_aes256_gcm_in_place_with_nonce(key, &mut buffer, aad, nonce_bytes)?;
+    Ok(SealedBox {
+        nonce: nonce_bytes,
+        ciphertext: buffer,
+    })
+}
+
+/// Encrypts `in_out` in-place (appending the 16-byte GCM tag), avoiding intermediate allocations.
+pub fn seal_aes256_gcm_in_place(
+    key: &DerivedKey,
+    in_out: &mut Vec<u8>,
+    aad: &[u8],
+) -> Result<[u8; NONCE_LEN], CryptoError> {
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| CryptoError::OperationFailed)?;
+    seal_aes256_gcm_in_place_with_nonce(key, in_out, aad, nonce_bytes)?;
+    Ok(nonce_bytes)
+}
+
+fn seal_aes256_gcm_in_place_with_nonce(
+    key: &DerivedKey,
+    in_out: &mut Vec<u8>,
+    aad: &[u8],
+    nonce_bytes: [u8; NONCE_LEN],
+) -> Result<(), CryptoError> {
     if aad.is_empty() {
         return Err(CryptoError::InvalidInput);
     }
     let unbound =
         UnboundKey::new(&AES_256_GCM, key.as_bytes()).map_err(|_| CryptoError::InvalidInput)?;
     let sealing_key = LessSafeKey::new(unbound);
-
-    let mut buffer = plaintext.to_vec();
     sealing_key
         .seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce_bytes),
             Aad::from(aad),
-            &mut buffer,
+            in_out,
         )
-        .map_err(|_| CryptoError::OperationFailed)?;
-
-    Ok(SealedBox {
-        nonce: nonce_bytes,
-        ciphertext: buffer,
-    })
+        .map_err(|_| CryptoError::OperationFailed)
 }
 
 /// Decrypts and verifies `sealed` against `aad` in constant time inside `ring`.
@@ -64,6 +94,18 @@ pub fn open_aes256_gcm(
     sealed: &SealedBox,
     aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    let mut buffer = sealed.ciphertext.clone();
+    open_aes256_gcm_in_place(key, &mut buffer, sealed.nonce, aad)?;
+    Ok(Zeroizing::new(buffer))
+}
+
+/// Decrypts `in_out` in place over a caller-managed scratch buffer, truncating to exact plaintext length.
+pub fn open_aes256_gcm_in_place(
+    key: &DerivedKey,
+    in_out: &mut Vec<u8>,
+    nonce_bytes: [u8; NONCE_LEN],
+    aad: &[u8],
+) -> Result<(), CryptoError> {
     if aad.is_empty() {
         return Err(CryptoError::InvalidInput);
     }
@@ -71,16 +113,64 @@ pub fn open_aes256_gcm(
         UnboundKey::new(&AES_256_GCM, key.as_bytes()).map_err(|_| CryptoError::InvalidInput)?;
     let opening_key = LessSafeKey::new(unbound);
 
-    let mut buffer = sealed.ciphertext.clone();
-    let plaintext = opening_key
+    let pt_len = opening_key
         .open_in_place(
-            Nonce::assume_unique_for_key(sealed.nonce),
+            Nonce::assume_unique_for_key(nonce_bytes),
             Aad::from(aad),
-            &mut buffer,
+            in_out,
         )
-        .map_err(|_| CryptoError::OperationFailed)?;
+        .map_err(|_| CryptoError::OperationFailed)?
+        .len();
+    in_out.truncate(pt_len);
+    Ok(())
+}
 
-    let len = plaintext.len();
-    buffer.truncate(len);
+/// Key-committing `AES-256-GCM` encryption binding a 256-bit keyed `BLAKE3` commitment over `(key, nonce, aad)`.
+pub fn seal_kc_aes256_gcm(
+    key: &DerivedKey,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<CommittedSealedBox, CryptoError> {
+    if aad.is_empty() {
+        return Err(CryptoError::InvalidInput);
+    }
+    let sealed = seal_aes256_gcm(key, plaintext, aad)?;
+    let commitment = compute_key_commitment(key, sealed.nonce, aad);
+    Ok(CommittedSealedBox {
+        nonce: sealed.nonce,
+        commitment,
+        ciphertext: sealed.ciphertext,
+    })
+}
+
+/// Verifies key commitment in constant time before decrypting `KC-AES-256-GCM`.
+pub fn open_kc_aes256_gcm(
+    key: &DerivedKey,
+    box_kc: &CommittedSealedBox,
+    aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    if aad.is_empty() {
+        return Err(CryptoError::InvalidInput);
+    }
+    let expected = compute_key_commitment(key, box_kc.nonce, aad);
+    if !ct_eq(&expected, &box_kc.commitment) {
+        return Err(CryptoError::OperationFailed);
+    }
+    let mut buffer = box_kc.ciphertext.clone();
+    open_aes256_gcm_in_place(key, &mut buffer, box_kc.nonce, aad)?;
     Ok(Zeroizing::new(buffer))
+}
+
+#[inline]
+fn compute_key_commitment(
+    key: &DerivedKey,
+    nonce: [u8; NONCE_LEN],
+    aad: &[u8],
+) -> [u8; COMMITMENT_LEN] {
+    let mut hasher = blake3::Hasher::new_keyed(key.as_bytes());
+    hasher.update(b"otter:kc:");
+    hasher.update(&nonce);
+    hasher.update(&(aad.len() as u32).to_be_bytes());
+    hasher.update(aad);
+    *hasher.finalize().as_bytes()
 }

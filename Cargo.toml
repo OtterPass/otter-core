@@ -14,14 +14,17 @@ edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+blake3 = { version = "1.8", features = ["zeroize"] }
 criterion = "0.8"
 hex = "0.4"
 libc = "0.2"
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
+opaque-ke = { version = "4.0", features = ["ristretto255", "std"] }
 proptest = "1.12"
 ring = "0.17"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 subtle = "2.6"
 thiserror = "2.0"
 unicode-normalization = "0.1"
@@ -37,4 +40,19 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.sha3]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.opaque-ke]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.voprf]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3

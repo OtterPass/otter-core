@@ -1,5 +1,7 @@
 //! `OT1` 128-bit Secret Key codec using Crockford Base32 and a GF(32) Damm check symbol.
 
+use std::ops::Deref;
+
 use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -13,6 +15,37 @@ pub const SECRET_KEY_LEN: usize = 16;
 pub(crate) const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const PAYLOAD_CHARS: usize = 26; // 26 * 5 = 130 bits (128 key bits + 2 zero pad bits)
 const TOTAL_BODY_CHARS: usize = PAYLOAD_CHARS + 1; // + 1 GF(32) Damm check symbol
+const OT1_FORMATTED_LEN: usize = 35; // "OT1-" + 27 body chars + 4 hyphens
+
+/// Stack-allocated, auto-zeroizing `OT1` string buffer (`0` heap allocations).
+pub struct Ot1StackBuf([u8; OT1_FORMATTED_LEN]);
+
+impl Ot1StackBuf {
+    pub fn as_str(&self) -> &str {
+        // SAFETY: Always constructed strictly from ASCII Crockford + `-` + `OT1` prefix.
+        unsafe { std::str::from_utf8_unchecked(&self.0) }
+    }
+}
+
+impl Deref for Ot1StackBuf {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl Zeroize for Ot1StackBuf {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Drop for Ot1StackBuf {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
 
 /// 128-bit client Secret Key protecting remote sync and external backups alongside Master Password.
 #[derive(Clone)]
@@ -38,47 +71,54 @@ impl SecretKey {
         &self.0
     }
 
-    /// Formats as canonical `OT1-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXX`.
-    pub fn to_ot1_string(&self) -> Zeroizing<String> {
+    /// Formats as canonical `OT1-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXX` strictly on stack (`0` heap allocations).
+    pub fn to_ot1_stack(&self) -> Ot1StackBuf {
         let mut symbols = [0u8; TOTAL_BODY_CHARS];
         encode_bytes_crockford(&self.0, &mut symbols[..PAYLOAD_CHARS]);
         let check_val = damm_gf32_check(0x1F, &symbols[..PAYLOAD_CHARS]) as usize;
         symbols[PAYLOAD_CHARS] = check_val as u8;
 
-        let mut out = String::with_capacity(36);
-        out.push_str("OT1-");
+        let mut buf = [0u8; OT1_FORMATTED_LEN];
+        buf[0..4].copy_from_slice(b"OT1-");
+        let mut cursor = 4;
         for (i, &sym) in symbols.iter().enumerate() {
             if i == 6 || i == 12 || i == 18 || i == 24 {
-                out.push('-');
+                buf[cursor] = b'-';
+                cursor += 1;
             }
-            out.push(char::from(CROCKFORD_ALPHABET[sym as usize]));
+            buf[cursor] = CROCKFORD_ALPHABET[sym as usize];
+            cursor += 1;
         }
         symbols.zeroize();
-        Zeroizing::new(out)
+        Ot1StackBuf(buf)
     }
 
-    /// Parses and GF(32)-Damm validates an `OT1` Secret Key (tolerating spaces, hyphens, case, `O/0`, `I/L/1`).
+    /// Formats as canonical `OT1-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXX`.
+    pub fn to_ot1_string(&self) -> Zeroizing<String> {
+        Zeroizing::new(self.to_ot1_stack().as_str().to_owned())
+    }
+
+    /// Parses and GF(32)-Damm validates an `OT1` Secret Key with zero heap allocations.
     pub fn parse_ot1(input: &str) -> Result<Self, CryptoError> {
-        let mut clean = Zeroizing::new(String::with_capacity(input.len()));
-        for ch in input.chars() {
-            if ch == '-' || ch.is_whitespace() {
+        let mut clean = Zeroizing::new([0u8; 30]);
+        let mut clean_len = 0usize;
+        for b in input.bytes() {
+            if b == b'-' || b.is_ascii_whitespace() {
                 continue;
             }
-            if !ch.is_ascii() {
+            if !b.is_ascii() || clean_len >= clean.len() {
                 return Err(CryptoError::InvalidSecretKey);
             }
-            clean.push(ch.to_ascii_uppercase());
+            clean[clean_len] = b.to_ascii_uppercase();
+            clean_len += 1;
         }
 
-        let body = clean
-            .strip_prefix("OT1")
-            .ok_or(CryptoError::InvalidSecretKey)?;
-        if body.len() != TOTAL_BODY_CHARS {
+        if clean_len != 3 + TOTAL_BODY_CHARS || &clean[0..3] != b"OT1" {
             return Err(CryptoError::InvalidSecretKey);
         }
 
         let mut decoded = Zeroizing::new([0u8; TOTAL_BODY_CHARS]);
-        for (i, b) in body.bytes().enumerate() {
+        for (i, &b) in clean[3..3 + TOTAL_BODY_CHARS].iter().enumerate() {
             decoded[i] = decode_crockford(b).ok_or(CryptoError::InvalidSecretKey)?;
         }
 

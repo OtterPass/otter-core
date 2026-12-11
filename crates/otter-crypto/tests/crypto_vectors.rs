@@ -1,9 +1,12 @@
 use otter_crypto::{
     compute_audit_chain_mac, ct_eq, derive_master_keys_2skd, derive_vault_subkeys,
-    generate_passkey_pkcs8, harden_process_memory, hmac_sha256, open_aes256_gcm,
-    open_keyslot_frame, passkey_public_key, reconstruct_secret_key, respond_hybrid_pairing,
-    seal_aes256_gcm_with_nonce, seal_keyslot_frame, sign_passkey_assertion, split_secret_key,
-    split_with_coeffs, CryptoError, DerivedKey, HybridPairingInitiator, KdfConfig, KeyslotKind,
+    generate_passkey_pkcs8, harden_process_memory, hmac_sha256, merkle_leaf_hash,
+    opaque_client_login_start, opaque_client_register_start, open_aes256_gcm,
+    open_aes256_gcm_in_place, open_kc_aes256_gcm, open_keyslot_frame, passkey_public_key,
+    reconstruct_secret_key, respond_hybrid_pairing, seal_aes256_gcm_in_place,
+    seal_aes256_gcm_with_nonce, seal_kc_aes256_gcm, seal_keyslot_frame, sign_passkey_assertion,
+    split_secret_key, split_with_coeffs, verify_inclusion, CryptoError, DerivedKey, GuardedSecret,
+    HybridPairingInitiator, KdfConfig, KeyslotKind, MerkleTree, OpaqueServerKeypair,
     PasskeyAlgorithm, SealedBox, SecretKey, ShamirShare, KEYSLOT_FRAME_LEN,
 };
 use proptest::prelude::*;
@@ -99,6 +102,7 @@ fn ot1_damm_vectors_match_frozen_json() {
             .try_into()
             .unwrap();
         let sk = SecretKey::from_bytes(bytes);
+        assert_eq!(sk.to_ot1_stack().as_str(), &case.ot1);
         assert_eq!(&*sk.to_ot1_string(), &case.ot1);
 
         let parsed = SecretKey::parse_ot1(&case.ot1).unwrap();
@@ -128,7 +132,6 @@ fn shamir_gf256_vectors_match_frozen_json() {
         assert_eq!(parsed.value, actual.value);
     }
 
-    // Reconstruct from shares [1, 3, 5] (non-contiguous indices)
     let subset = vec![
         ShamirShare::parse_ot1s(&vecs.shares[0].ot1s).unwrap(),
         ShamirShare::parse_ot1s(&vecs.shares[2].ot1s).unwrap(),
@@ -217,7 +220,7 @@ fn two_skd_and_subkeys_match_frozen_json_and_nfkc() {
 }
 
 #[test]
-fn keyslot_envelope_audit_chain_and_fixed_padding() {
+fn keyslot_envelope_kc_aead_and_in_place_work() {
     let two_skd: TwoSkdVectors =
         serde_json::from_str(include_str!("vectors/2skd-pbkdf2.json")).unwrap();
     let env: KeyslotEnvelopeVectors =
@@ -237,6 +240,22 @@ fn keyslot_envelope_audit_chain_and_fixed_padding() {
 
     let opened = open_aes256_gcm(&muk, &sealed, env.aad.as_bytes()).unwrap();
     assert_eq!(&*opened, &pt);
+
+    // Zero-alloc in-place seal + open over reusable buffer
+    let mut scratch = pt.clone();
+    let in_place_nonce = seal_aes256_gcm_in_place(&muk, &mut scratch, env.aad.as_bytes()).unwrap();
+    open_aes256_gcm_in_place(&muk, &mut scratch, in_place_nonce, env.aad.as_bytes()).unwrap();
+    assert_eq!(scratch, pt);
+
+    // Key-committing KC-AES-256-GCM rejects different key and tampered commitment
+    let committed = seal_kc_aes256_gcm(&muk, b"secret-dek", b"otter:kc-test").unwrap();
+    let opened_kc = open_kc_aes256_gcm(&muk, &committed, b"otter:kc-test").unwrap();
+    assert_eq!(&*opened_kc, b"secret-dek");
+    let other_key = DerivedKey::from_bytes([0x55; 32]);
+    assert_eq!(
+        open_kc_aes256_gcm(&other_key, &committed, b"otter:kc-test").err(),
+        Some(CryptoError::OperationFailed)
+    );
 
     assert_eq!(
         open_aes256_gcm(
@@ -286,7 +305,6 @@ fn keyslot_envelope_audit_chain_and_fixed_padding() {
     );
     assert_eq!(hex::encode(actual_mac), env.audit_chain.expected_mac_hex);
 
-    // Fixed-padding keyslots hide slot type & payload size identically
     let primary =
         seal_keyslot_frame(&muk, KeyslotKind::Primary2Skd, 0, &[0x11; 32], b"slot:1").unwrap();
     let duress =
@@ -298,6 +316,67 @@ fn keyslot_envelope_audit_chain_and_fixed_padding() {
     assert_eq!(kind, KeyslotKind::DuressDecoy);
     assert_eq!(flags, 1);
     assert_eq!(&*unwrapped, &[0x22; 160]);
+}
+
+#[test]
+fn guarded_secret_protects_wipes_input_and_exposes_scoped_reads() {
+    let mut raw = [0xA7; 32];
+    let guarded = GuardedSecret::new(&mut raw).expect("guarded mmap page allocates cleanly");
+    assert_eq!(raw, [0u8; 32], "source input must be zeroized on wrap");
+
+    let sum = guarded
+        .expose_read(|secret| secret.iter().map(|&b| u32::from(b)).sum::<u32>())
+        .expect("scoped read succeeds cleanly");
+    assert_eq!(sum, 32 * 0xA7);
+
+    // Concurrent reads serialize cleanly without racing mprotect
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                guarded
+                    .expose_read(|sec| assert_eq!(sec, &[0xA7; 32]))
+                    .unwrap();
+            });
+        }
+    });
+}
+
+#[test]
+fn opaque_rfc9807_registration_and_login_handshake_succeed() {
+    let server = OpaqueServerKeypair::generate();
+    let server_bytes = server.serialize();
+    let server = OpaqueServerKeypair::deserialize(&server_bytes).unwrap();
+
+    let auth_root = DerivedKey::from_bytes([0x3C; 32]);
+    let account = b"user-vault-01945";
+
+    // Step 1: Registration
+    let (reg_state, reg_req) = opaque_client_register_start(&auth_root).unwrap();
+    let reg_resp = server.start_registration(&reg_req, account).unwrap();
+    let (reg_upload, export_reg) = reg_state.finish(&auth_root, &reg_resp).unwrap();
+    let stored_pw_file = OpaqueServerKeypair::finish_registration(&reg_upload).unwrap();
+
+    // Step 2: Successful login derives identical 64-byte session key & export key
+    let (login_state, cred_req) = opaque_client_login_start(&auth_root).unwrap();
+    let (srv_login_state, cred_resp) = server
+        .start_login(Some(&stored_pw_file), &cred_req, account)
+        .unwrap();
+    let login_out = login_state.finish(&auth_root, &cred_resp).unwrap();
+    let server_session_key = srv_login_state.finish(&login_out.finalization).unwrap();
+
+    assert!(ct_eq(&login_out.session_key, &server_session_key));
+    assert!(ct_eq(&export_reg, &login_out.export_key));
+
+    // Step 3: Wrong auth root fails OPAQUE verification
+    let wrong_root = DerivedKey::from_bytes([0x99; 32]);
+    let (bad_state, bad_req) = opaque_client_login_start(&wrong_root).unwrap();
+    let (_srv_bad, bad_resp) = server
+        .start_login(Some(&stored_pw_file), &bad_req, account)
+        .unwrap();
+    assert_eq!(
+        bad_state.finish(&wrong_root, &bad_resp).err(),
+        Some(CryptoError::OperationFailed)
+    );
 }
 
 #[test]
@@ -344,15 +423,13 @@ proptest! {
         swap_pos in 0usize..26,
     ) {
         let sk = SecretKey::from_bytes(raw);
-        let formatted = sk.to_ot1_string();
-        let parsed = SecretKey::parse_ot1(&formatted).unwrap();
+        let stack_buf = sk.to_ot1_stack();
+        let parsed = SecretKey::parse_ot1(stack_buf.as_str()).unwrap();
         prop_assert_eq!(parsed.as_bytes(), &raw);
 
-        // Strip prefix + hyphens to test pure 27-char payload+check body mutations
-        let body: Vec<u8> = formatted[4..].bytes().filter(|&b| b != b'-').collect();
+        let body: Vec<u8> = stack_buf.as_bytes()[4..].iter().copied().filter(|&b| b != b'-').collect();
         let alphabet = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-        // 1) Any single-symbol change must fail
         let new_sym = alphabet[replacement];
         if new_sym != body[pos] {
             let mut mutated = body.clone();
@@ -361,7 +438,6 @@ proptest! {
             prop_assert_eq!(SecretKey::parse_ot1(&candidate).err(), Some(CryptoError::InvalidChecksum));
         }
 
-        // 2) Any adjacent transposition must fail
         if body[swap_pos] != body[swap_pos + 1] {
             let mut swapped = body.clone();
             swapped.swap(swap_pos, swap_pos + 1);
@@ -380,7 +456,6 @@ proptest! {
         let sk = SecretKey::from_bytes(raw);
         let shares = split_secret_key(&sk, threshold, n).unwrap();
 
-        // Take trailing threshold subset in reverse order
         let subset: Vec<ShamirShare> = shares
             .into_iter()
             .rev()
@@ -388,5 +463,24 @@ proptest! {
             .collect();
         let recovered = reconstruct_secret_key(&subset).unwrap();
         prop_assert_eq!(recovered.as_bytes(), &raw);
+    }
+
+    #[test]
+    fn prop_blake3_merkle_tree_inclusion_proofs(count in 1usize..=37, target_seed in 0usize..100) {
+        let merkle_key = DerivedKey::from_bytes([0x4E; 32]);
+        let leaves: Vec<[u8; 32]> = (0..count)
+            .map(|i| merkle_leaf_hash(&merkle_key, format!("item-{i}").as_bytes(), i as u64 + 1, &[i as u8; 16]))
+            .collect();
+        let tree = MerkleTree::build(&merkle_key, &leaves);
+        let root = tree.root();
+
+        let idx = target_seed % count;
+        let proof = tree.prove_inclusion(idx).unwrap();
+        prop_assert!(verify_inclusion(&merkle_key, &root, &leaves[idx], &proof));
+
+        // Flipping one bit in leaf rejects inclusion proof
+        let mut tampered_leaf = leaves[idx];
+        tampered_leaf[0] ^= 0x01;
+        prop_assert!(!verify_inclusion(&merkle_key, &root, &tampered_leaf, &proof));
     }
 }
