@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/otter-crypto",
+    "crates/otter-vault",
+    "crates/otter-storage",
+    "crates/otter-sync-client",
+    "crates/otter-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# Keep third-party crypto crates fast even in debug/test builds without slowing workspace codegen.
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.hkdf]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac", "simple"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2.0"
+zeroize = { version = "1.8", features = ["derive"] }

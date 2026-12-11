@@ -1,0 +1,8 @@
+[package]
+name = "otter-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+otter-vault = { path = "../otter-vault" }
