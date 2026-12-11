@@ -12,34 +12,50 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
 jobs:
-  rebuild:
-    name: clean rebuild determinism
-    runs-on: ubuntu-latest
+  build:
+    name: clean build (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [a, b]
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          cache-on-failure: true
-      - name: Build #1
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
+        with:
+          toolchain: 1.90.0
+      - name: Build twice on this runner and record checksums
+        run: scripts/repro-build.sh both
+      - name: Save checksums
         env:
-          CARGO_INCREMENTAL: "0"
-          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/otter"
-        run: |
-          cargo build -p otter-ffi --profile hardened --locked
-          sha256sum target/hardened/libotter_ffi.a target/hardened/libotter_ffi.so > /tmp/build-1.sha
-      - name: Clean
-        run: cargo clean
-      - name: Build #2
-        env:
-          CARGO_INCREMENTAL: "0"
-          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/otter"
-        run: |
-          cargo build -p otter-ffi --profile hardened --locked
-          sha256sum target/hardened/libotter_ffi.a target/hardened/libotter_ffi.so > /tmp/build-2.sha
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: cp target/repro/first.sha256 "checksums-$RUNNER_LABEL.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: repro-checksums-${{ matrix.runner }}
+          path: checksums-${{ matrix.runner }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  compare:
+    name: compare independent runners
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: repro-checksums-*
+          path: checksums
+          merge-multiple: true
       - name: Compare
         run: |
-          diff -u /tmp/build-1.sha /tmp/build-2.sha
-          echo "Artifacts are bit-for-bit reproducible."
+          diff -u checksums/checksums-a.sha256 checksums/checksums-b.sha256
+          echo "Artifacts are bit-for-bit reproducible across independent runners."

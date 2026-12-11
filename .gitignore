@@ -4,3 +4,7 @@
 *.profdata
 .DS_Store
 /formal/tools/
+/dist/
+*.cdx.json
+lcov.info
+mutants.out*

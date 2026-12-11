@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-otter-crypto = { path = "../otter-crypto" }
+otter-crypto = { version = "0.1.0", path = "../otter-crypto" }
 
 [lints]
 workspace = true

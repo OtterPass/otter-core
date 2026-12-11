@@ -1,6 +1,11 @@
 [advisories]
 version = 2
 yanked = "deny"
+# Accepted with written analysis; see docs/SUPPLY-CHAIN.md "Accepted advisories".
+ignore = [
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is pulled transitively by elliptic-curve 0.13.8 (opaque-ke 4.0.1 -> voprf 0.5.0). Otter's Ristretto255 OPRF performs secret-scalar inversion and group arithmetic with curve25519-dalek's constant-time Scalar, not crypto-bigint. The fixed crypto-bigint 0.7.x is API-incompatible with elliptic-curve 0.13; revisit when opaque-ke 5 is stable." },
+    { id = "RUSTSEC-2026-0620", reason = "The vulnerable curve25519-dalek AVX-512 backend is never selected. Release builds use stable Rust 1.90.0 with no curve25519_dalek_backend cfg, no target-cpu=native, and no avx512ifma/avx512vl target features; serial and simd backends are unaffected. The fixed 4.2.0 release is yanked." },
+]
 
 [licenses]
 version = 2

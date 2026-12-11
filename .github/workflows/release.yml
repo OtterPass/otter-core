@@ -3,48 +3,84 @@ name: Release
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   build:
     name: hardened build + SBOM + provenance
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    # Configure this environment with required reviewers and a tag policy before
+    # the first release; it is the manual approval gate for tag publishing.
+    environment: release
+    timeout-minutes: 60
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: write # attach the bundle to the GitHub release
+      id-token: write # mint the Sigstore OIDC signing token
+      attestations: write # persist SLSA and SBOM attestations
+      artifact-metadata: write # record artifact metadata for attestations
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
+        with:
+          toolchain: 1.90.0
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-cyclonedx@0.5.10
+      - name: Pin build epoch to the tagged commit
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - name: Build hardened FFI artifacts
-        run: cargo build -p otter-ffi --profile hardened --locked
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/otter --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/cargo/registry"
+          cargo build -p otter-ffi --profile hardened --locked
       - name: Generate CycloneDX SBOM
         run: |
-          cargo install cargo-cyclonedx --locked
-          cargo cyclonedx --format json --all --output sbom
-      - name: Create checksums
+          cargo cyclonedx --format json --spec-version 1.5 --describe crate --all
+          mkdir -p dist
+          cp crates/*/*.cdx.json dist/
+      - name: Assemble release bundle
         run: |
           mkdir -p dist
-          cp target/hardened/libotter_ffi.* dist/
-          cp sbom/*.json dist/ || true
-          (cd dist && sha256sum * > SHA256SUMS)
-      - uses: actions/attest-build-provenance@v2
+          cp target/hardened/libotter_ffi.a target/hardened/libotter_ffi.so dist/
+          cp Cargo.lock LICENSE README.md dist/
+          (cd dist && find . -type f ! -name SHA256SUMS -print0 \
+            | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/SHA256SUMS")
+          mv "$RUNNER_TEMP/SHA256SUMS" dist/SHA256SUMS
+      - name: Attest SLSA build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: "dist/*"
-      - uses: actions/upload-artifact@v4
+          subject-path: "dist/**"
+      - name: Attest CycloneDX SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: "dist/libotter_ffi.*"
+          sbom-path: "dist/otter-ffi.cdx.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-artifacts
           path: dist
           if-no-files-found: error
-      - uses: softprops/action-gh-release@v2
+          retention-days: 90
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          files: dist/*
+          files: |
+            dist/libotter_ffi.a
+            dist/libotter_ffi.so
+            dist/Cargo.lock
+            dist/LICENSE
+            dist/README.md
+            dist/SHA256SUMS
+            dist/*.cdx.json
           generate_release_notes: true
           fail_on_unmatched_files: true

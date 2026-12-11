@@ -14,7 +14,7 @@ wire formats and cryptographic contracts; this file covers implementation assura
 | C4 | Untrusted input cannot cause memory unsafety or panics | no `unsafe` outside audited modules, fuzzing, property tests, malformed-input totality tests |
 | C5 | Unlock material resists offline guessing and cross-vault reuse | 2SKD (PBKDF2 + Secret Key), per-vault/keyslot salts, Argon2id portable KDF |
 | C6 | Verification is continuous, not one-shot | vectors + proptest + fuzz + Miri + ASan/TSan + mutation testing + coverage gate |
-| C7 | The dependency graph is reviewable and locked | `Cargo.lock`, `cargo-deny`, RustSec audit, grouped Dependabot, SBOM + provenance on release |
+| C7 | The dependency graph and release inputs are locked, reviewable, and reproducible | `Cargo.lock`, `cargo-deny`, RustSec audit, SHA-pinned actions, pinned toolchain, SBOM + provenance, independent rebuild comparison |
 | C8 | Timing does not branch on secret data in the audited primitives | constant-time equality, branchless GF(32)/GF(256) arithmetic, no secret-indexed lookup tables |
 
 ## Threat model
@@ -87,18 +87,27 @@ plaintext, audit ledger.
 | Timing harness | `cargo test --release --test timing` (ignored by default) | Large secret-dependent timing deltas |
 | TLA+ sync model | `make tla` | Client rollback, forked views, lost writes, convergence |
 | Tamarin 2SKD model | `make tamarin` | Two-factor isolation, SyncAuthRoot domain separation |
+| Reproducible build | `make repro` | Nondeterministic artifacts, path/time leakage |
+| Workflow audit | `actionlint`, `zizmor` | Unpinned actions, injection, excessive permissions |
 | rustfmt / clippy / rustdoc | `make verify` | Style, lint, and documentation drift |
 
 ### 4. Supply-chain layer
 
-- `Cargo.lock` committed; CI builds `--locked`.
+- `Cargo.lock` committed; every CI build passes `--locked`; the Rust toolchain is
+  pinned to 1.90.0 by `rust-toolchain.toml` and installed explicitly in CI.
 - `cargo-deny` enforces an allowlisted license set, forbids wildcard deps and
   `openssl`/`openssl-sys`, and rejects unknown registries/git sources.
 - RustSec audit runs on every push/PR; Dependabot groups weekly updates.
+- Every GitHub Action is pinned to a full commit SHA and checked by `zizmor`
+  (auditor persona) and `actionlint`; build tools and formal tools are pinned to
+  exact versions, and downloaded formal binaries are SHA-256 verified.
 - Releases are built with the `hardened` profile (`fat` LTO, one codegen unit,
-  `panic=abort`, overflow checks), attested with GitHub build provenance, and shipped
-  with a CycloneDX SBOM and SHA-256 manifest.
-- A scheduled job rebuilds the FFI artifacts from clean state and compares hashes.
+  `panic=abort`, overflow checks), attested with SLSA build provenance and a
+  CycloneDX SBOM attestation, and shipped with a CycloneDX SBOM and SHA-256
+  manifest. Release builds use no compiler cache.
+- Two independent CI runners rebuild the FFI artifacts from clean state and
+  diff-check SHA-256 digests; `make repro` performs the same check locally.
+  See [`SUPPLY-CHAIN.md`](SUPPLY-CHAIN.md).
 
 ## Residual risks and open work
 
@@ -115,6 +124,9 @@ plaintext, audit ledger.
    CI. No model is connected to the Rust code by a refinement proof.
 5. **Mutation score is currently informational.** The weekly job is advisory until a
    baseline score is established.
+6. **Reproducibility is self-attested.** The CI comparison proves that independent
+   runners using the pinned inputs produce identical bytes; it does not yet include
+   an external rebuilder or a vendored, network-free build.
 
 ## Reproducing the case
 
@@ -124,5 +136,7 @@ make sanitizers    # ASan + TSan
 make fuzz          # short local fuzz pass
 make coverage      # llvm-cov with an 80% line gate
 make mutants       # mutation testing (slow)
-make formal        # TLA+ model check
+make audit deny    # RustSec advisories + license/source policy
+make repro         # two clean hardened builds, bit-for-bit comparison
+make formal        # TLA+ model check + Tamarin 2SKD proof
 ```

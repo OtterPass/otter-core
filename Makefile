@@ -1,8 +1,9 @@
 # Local assurance harness. CI runs the same gates; this file keeps them one command away.
-CARGO ?= cargo +stable
+# Bare `cargo` honours rust-toolchain.toml (1.90.0); CI uses the same pin.
+CARGO ?= cargo
 NIGHTLY ?= cargo +nightly
 
-.PHONY: verify fmt clippy test msrv docs miri sanitizers fuzz coverage mutants audit deny formal tla tamarin clean
+.PHONY: verify fmt clippy test msrv docs miri sanitizers fuzz coverage mutants audit deny repro sbom formal tla tamarin clean
 
 verify: fmt clippy test docs miri
 
@@ -52,6 +53,12 @@ audit:
 
 deny:
 	$(CARGO) deny check
+
+repro:
+	./scripts/repro-build.sh
+
+sbom:
+	$(CARGO) cyclonedx --format json --spec-version 1.5 --describe crate --all
 
 formal: tla tamarin
 

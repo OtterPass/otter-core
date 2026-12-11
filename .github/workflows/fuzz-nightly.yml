@@ -20,20 +20,26 @@ permissions:
 jobs:
   fuzz:
     name: fuzz (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         target: [fuzz_ot1, fuzz_ot1s, fuzz_kc_aead, fuzz_stream]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+        with:
+          toolchain: nightly-2026-12-01
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           workspaces: crates/otter-crypto/fuzz -> target
-      - run: cargo install cargo-fuzz --locked
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: crates/otter-crypto/fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
@@ -41,11 +47,14 @@ jobs:
             fuzz-corpus-${{ matrix.target }}-
       - name: Fuzz
         working-directory: crates/otter-crypto/fuzz
+        env:
+          FUZZ_SECONDS: ${{ inputs.seconds || '900' }}
+          FUZZ_TARGET: ${{ matrix.target }}
         run: >
-          cargo fuzz run ${{ matrix.target }} --
-          -max_total_time=${{ inputs.seconds || '900' }}
+          cargo fuzz run "$FUZZ_TARGET" --
+          -max_total_time="$FUZZ_SECONDS"
           -rss_limit_mb=4096
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
           name: fuzz-crash-${{ matrix.target }}

@@ -124,7 +124,7 @@ fn guarded_secret_reseals_and_recovers_after_closure_panic() {
     assert_eq!(raw, [0u8; 32], "caller input must be zeroized");
 
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let _ = guarded.expose_read(|_| -> () { panic!("intentional panic inside read window") });
+        let _ = guarded.expose_read(|_| panic!("intentional panic inside read window"));
     }));
     assert!(result.is_err());
 

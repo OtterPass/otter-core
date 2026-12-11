@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-otter-vault = { path = "../otter-vault" }
+otter-vault = { version = "0.1.0", path = "../otter-vault" }
 
 [lints]
 workspace = true

@@ -21,24 +21,23 @@ env:
 jobs:
   tla:
     name: TLA+ (TLC)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "21"
-      - name: Download tla2tools
-        run: |
-          mkdir -p formal/tools
-          curl -fsSL -o formal/tools/tla2tools.jar \
-            https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
       - name: Model-check safety and liveness
+        # run-tlc.sh downloads the pinned TLA+ tools release and verifies its
+        # SHA-256 before invoking TLC.
         run: formal/run-tlc.sh
 
   tamarin:
     name: Tamarin (${{ matrix.model }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -51,21 +50,29 @@ jobs:
           - model: pq_hybrid.spthy
             required: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install Tamarin and Maude
         run: |
           curl -fsSL -o /tmp/tamarin.tar.gz \
             https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz
+          echo "201be06f469e47cff554df6ca93db8366fc2c69d70c61fcbd1370a1074b469c6  /tmp/tamarin.tar.gz" \
+            | sha256sum -c -
           tar -xzf /tmp/tamarin.tar.gz -C /tmp
           sudo install -m 0755 /tmp/tamarin-prover /usr/local/bin/tamarin-prover
 
           curl -fsSL -o /tmp/maude.zip \
             https://github.com/maude-lang/Maude/releases/download/Maude3.4/Maude-linux.zip
+          echo "f56220220e84b9a0fb4b59bbbf544db4ed7f41170d9c48afb2d6c7f6f6f9ca98  /tmp/maude.zip" \
+            | sha256sum -c -
           unzip -q /tmp/maude.zip -d /tmp/maude
           sudo install -m 0755 /tmp/maude/Linux64/maude.linux64 /usr/local/bin/maude
           echo "MAUDE_LIB=/tmp/maude/Linux64" >> "$GITHUB_ENV"
       - name: Prove
         continue-on-error: ${{ matrix.required == false }}
+        env:
+          MODEL: ${{ matrix.model }}
         run: |
           cd formal/tamarin
-          timeout 1200 tamarin-prover --prove "${{ matrix.model }}"
+          timeout 1200 tamarin-prover --prove "$MODEL"
