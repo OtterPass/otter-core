@@ -1,6 +1,6 @@
 //! Process and RAM hardening utilities (page-isolated mlocked buffers, core-dump suppression, constant-time equality).
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 use std::{
     ptr::{self, NonNull},
     slice,
@@ -10,7 +10,7 @@ use std::{
 use subtle::ConstantTimeEq;
 
 use crate::error::CryptoError;
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 use crate::guarded::os_page_size;
 
 /// Returns `true` if `a` and `b` are equal in constant time.
@@ -22,13 +22,13 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub(crate) struct LockedPageBuf {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     ptr: NonNull<u8>,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     alloc_len: usize,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     len: usize,
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), miri))]
     buf: zeroize::Zeroizing<Vec<u8>>,
 }
 
@@ -37,7 +37,7 @@ impl LockedPageBuf {
         if len == 0 {
             return Err(CryptoError::InvalidInput);
         }
-        #[cfg(unix)]
+        #[cfg(all(unix, not(miri)))]
         {
             let page_size = os_page_size()?;
             let rem = len % page_size;
@@ -77,7 +77,7 @@ impl LockedPageBuf {
                 len,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(any(not(unix), miri))]
         {
             Ok(Self {
                 buf: zeroize::Zeroizing::new(vec![0u8; len]),
@@ -86,24 +86,24 @@ impl LockedPageBuf {
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(miri)))]
         // SAFETY: `ptr` points to `len <= alloc_len` initialized readable bytes owned by `self`.
         unsafe {
             slice::from_raw_parts(self.ptr.as_ptr(), self.len)
         }
-        #[cfg(not(unix))]
+        #[cfg(any(not(unix), miri))]
         {
             &self.buf
         }
     }
 
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(miri)))]
         // SAFETY: Exclusive `&mut self` guarantees no aliasing over `[ptr, ptr + len)`.
         unsafe {
             slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len)
         }
-        #[cfg(not(unix))]
+        #[cfg(any(not(unix), miri))]
         {
             &mut self.buf
         }
@@ -112,7 +112,7 @@ impl LockedPageBuf {
 
 impl Drop for LockedPageBuf {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(miri)))]
         // SAFETY: Volatile zeroization precedes `munlock` + `munmap` over dedicated private pages.
         unsafe {
             for i in 0..self.len {
@@ -122,11 +122,16 @@ impl Drop for LockedPageBuf {
             let _ = libc::munlock(self.ptr.as_ptr().cast(), self.alloc_len);
             let _ = libc::munmap(self.ptr.as_ptr().cast(), self.alloc_len);
         }
+        #[cfg(any(not(unix), miri))]
+        {
+            use zeroize::Zeroize;
+            self.buf.zeroize();
+        }
     }
 }
 
 /// Disables OS core dumps and ptrace memory inspection where supported.
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 pub fn harden_process_memory() {
     // SAFETY: Setting `RLIMIT_CORE` to 0 disables core dump generation cleanly.
     unsafe {
@@ -144,5 +149,5 @@ pub fn harden_process_memory() {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), miri))]
 pub fn harden_process_memory() {}

@@ -13,6 +13,18 @@ exclude = ["crates/otter-crypto/fuzz"]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+rust-version = "1.90"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
 argon2 = { version = "0.5", features = ["zeroize"] }
@@ -33,6 +45,17 @@ unicode-normalization = "0.1"
 zeroize = { version = "1.8", features = ["derive"] }
 
 [profile.release]
+overflow-checks = true
+
+# Maximum-assurance profile for shipped FFI artifacts and release binaries.
+# `panic = "abort"` eliminates unwind tables from the final artifact; the FFI layer
+# must therefore convert all recoverable failures into `Result` before crossing.
+[profile.hardened]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
 overflow-checks = true
 
 [profile.dev.package.ring]

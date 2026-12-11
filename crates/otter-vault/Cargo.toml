@@ -3,6 +3,10 @@ name = "otter-vault"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 otter-crypto = { path = "../otter-crypto" }
+
+[lints]
+workspace = true

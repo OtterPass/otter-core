@@ -1,0 +1,6 @@
+# Tests are allowed to use assertions and setup helpers that would be lints in
+# shipping code. Production modules are still covered by the workspace-level
+# `unwrap_used`/`expect_used`/`panic` denials.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

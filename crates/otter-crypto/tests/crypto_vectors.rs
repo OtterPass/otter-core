@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::io::Cursor;
 
 use otter_crypto::{
@@ -606,7 +608,7 @@ fn passkey_and_pq_hybrid_mlkem768_x25519_pairing_succeed() {
         .unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 #[test]
 fn guarded_secret_wipeonfork_zeroes_child_page() {
     let mut raw = [0xA7; 32];

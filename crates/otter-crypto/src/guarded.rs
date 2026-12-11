@@ -1,19 +1,30 @@
 //! `libsodium`-style guard-paged, mlocked, core-dump-excluded secret container (`GuardedSecret`).
 
+#[cfg(all(unix, not(miri)))]
+use std::sync::OnceLock;
 use std::{
     fmt,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
+#[cfg(all(unix, not(miri)))]
+use std::{
     ptr::{self, NonNull},
-    sync::{
-        atomic::{compiler_fence, Ordering},
-        Mutex, OnceLock,
-    },
+    sync::atomic::{compiler_fence, Ordering},
 };
 
 use zeroize::Zeroize;
 
 use crate::error::CryptoError;
 
-#[cfg(unix)]
+/// Locks `mutex`, recovering the guard if a previous holder panicked while touching the
+/// protected page. `GuardedSecret` reseals the page through an RAII guard before unwinding,
+/// so the invariant protected by the mutex still holds and poisoning must not brick the
+/// secret for the rest of the process lifetime.
+pub(crate) fn lock_ignore_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(all(unix, not(miri)))]
 pub(crate) fn os_page_size() -> Result<usize, CryptoError> {
     static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
     if let Some(&ps) = PAGE_SIZE.get() {
@@ -35,15 +46,15 @@ pub(crate) fn os_page_size() -> Result<usize, CryptoError> {
 /// same process). Calling [`GuardedSecret::expose_read`] briefly marks the page `PROT_READ`
 /// inside a mutex + panic-safe RAII guard and immediately restores `PROT_NONE` on exit.
 pub struct GuardedSecret<const N: usize> {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     base: NonNull<u8>,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     secret_ptr: NonNull<u8>,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     total_len: usize,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     access_lock: Mutex<()>,
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), miri))]
     fallback: Mutex<[u8; N]>,
 }
 
@@ -63,13 +74,16 @@ impl<const N: usize> GuardedSecret<N> {
     /// Allocates a guarded page for `N` secret bytes, copies `secret` into it, wipes `secret`
     /// unconditionally (even on error), and seals the page to `PROT_NONE`.
     pub fn new(secret: &mut [u8; N]) -> Result<Self, CryptoError> {
-        #[cfg(unix)]
+        if N == 0 {
+            return Err(CryptoError::InvalidInput);
+        }
+        #[cfg(all(unix, not(miri)))]
         {
             let res = Self::new_unix(secret);
             secret.zeroize();
             res
         }
-        #[cfg(not(unix))]
+        #[cfg(any(not(unix), miri))]
         {
             let copy = *secret;
             secret.zeroize();
@@ -79,7 +93,7 @@ impl<const N: usize> GuardedSecret<N> {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     fn new_unix(secret: &mut [u8; N]) -> Result<Self, CryptoError> {
         let page_size = os_page_size()?;
         if N == 0 || N > page_size {
@@ -161,12 +175,9 @@ impl<const N: usize> GuardedSecret<N> {
 
     /// Briefly maps the secret page `PROT_READ` for `f`, then restores `PROT_NONE` even on panic.
     pub fn expose_read<R>(&self, f: impl FnOnce(&[u8; N]) -> R) -> Result<R, CryptoError> {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(miri)))]
         {
-            let _guard = self
-                .access_lock
-                .lock()
-                .map_err(|_| CryptoError::OperationFailed)?;
+            let _guard = lock_ignore_poison(&self.access_lock);
             let page_size = self.total_len / 3;
             // SAFETY: Protected by `access_lock`; middle page is valid for `page_size` bytes.
             let ok = unsafe {
@@ -183,24 +194,21 @@ impl<const N: usize> GuardedSecret<N> {
             let slice_ref = unsafe { &*self.secret_ptr.as_ptr().cast::<[u8; N]>() };
             Ok(f(slice_ref))
         }
-        #[cfg(not(unix))]
+        #[cfg(any(not(unix), miri))]
         {
-            let guard = self
-                .fallback
-                .lock()
-                .map_err(|_| CryptoError::OperationFailed)?;
+            let guard = lock_ignore_poison(&self.fallback);
             Ok(f(&guard))
         }
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 struct ResealGuard {
     ptr: *mut u8,
     len: usize,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(miri)))]
 impl Drop for ResealGuard {
     fn drop(&mut self) {
         // SAFETY: Always restores `PROT_NONE` on scope exit or panic unwind.
@@ -212,7 +220,7 @@ impl Drop for ResealGuard {
 
 impl<const N: usize> Drop for GuardedSecret<N> {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        #[cfg(all(unix, not(miri)))]
         {
             let page_size = self.total_len / 3;
             // SAFETY: Unprotects secret page, performs volatile zeroization, munlocks, and unmaps guard+secret pages.
@@ -230,11 +238,9 @@ impl<const N: usize> Drop for GuardedSecret<N> {
                 let _ = libc::munmap(self.base.as_ptr().cast(), self.total_len);
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(any(not(unix), miri))]
         {
-            if let Ok(mut guard) = self.fallback.lock() {
-                guard.zeroize();
-            }
+            lock_ignore_poison(&self.fallback).zeroize();
         }
     }
 }

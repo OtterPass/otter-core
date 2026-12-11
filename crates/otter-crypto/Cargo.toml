@@ -3,6 +3,7 @@ name = "otter-crypto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 argon2.workspace = true
@@ -27,3 +28,6 @@ serde_json.workspace = true
 [[bench]]
 name = "crypto_bench"
 harness = false
+
+[lints]
+workspace = true

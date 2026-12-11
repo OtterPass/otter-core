@@ -1,0 +1,123 @@
+# otter-core Assurance Case
+
+This document is the map of what `otter-core` claims, what it does not claim, and
+which automated gates stand behind each claim. `specs/` remains the authority for
+wire formats and cryptographic contracts; this file covers implementation assurance.
+
+## Claims
+
+| # | Claim | Primary mechanisms |
+|---|-------|--------------------|
+| C1 | Secret bytes do not linger in ordinary heap/stack memory | `GuardedSecret`, `LockedPageBuf`, `Zeroizing`, volatile zeroization + compiler fences |
+| C2 | Secrets resist accidental disclosure through diagnostics | redacted `Debug` impls, non-leaking `CryptoError`, no secret-bearing `Display` |
+| C3 | Crypto constructions bind every context they authenticate | CMT-4 commitments, STREAM per-chunk AAD, Merkle leaf-count binding, domain-separated HKDF labels |
+| C4 | Untrusted input cannot cause memory unsafety or panics | no `unsafe` outside audited modules, fuzzing, property tests, malformed-input totality tests |
+| C5 | Unlock material resists offline guessing and cross-vault reuse | 2SKD (PBKDF2 + Secret Key), per-vault/keyslot salts, Argon2id portable KDF |
+| C6 | Verification is continuous, not one-shot | vectors + proptest + fuzz + Miri + ASan/TSan + mutation testing + coverage gate |
+| C7 | The dependency graph is reviewable and locked | `Cargo.lock`, `cargo-deny`, RustSec audit, grouped Dependabot, SBOM + provenance on release |
+| C8 | Timing does not branch on secret data in the audited primitives | constant-time equality, branchless GF(32)/GF(256) arithmetic, no secret-indexed lookup tables |
+
+## Threat model
+
+Assets: Master Password, 128-bit Secret Key, MUK/DEK/subkeys, OPAQUE state, vault
+plaintext, audit ledger.
+
+**In scope.**
+
+- A local process or user-level attacker reading process memory, core dumps, swap, or
+  forked children.
+- A malicious or compromised sync server replaying, rolling back, reordering, or
+  splicing ciphertexts.
+- Offline attackers who obtain vault blobs or backups.
+- Untrusted input through parsers (OT1/OT1S, keyslot frames, stream frames, Merkle
+  proofs, OPAQUE messages, PQ bundles).
+- Supply-chain compromise through crates or GitHub Actions.
+
+**Out of scope (explicit non-goals).**
+
+- Root/administrator or kernel-level attackers; hardware attestation; cold-boot and
+  DMA attacks; speculative-execution side channels.
+- Formal verification of the cryptographic constructions. The formal models under
+  `formal/` are design evidence, not a proof of the Rust implementation.
+- Side-channel certification. The timing harness is statistical evidence, not a
+  constant-time proof.
+- Enterprise RBAC, multi-user semantics, telemetry — out of scope by manifesto.
+
+## Layered gates
+
+### 1. Type and memory layer
+
+- `GuardedSecret` places secrets on dedicated pages with `PROT_NONE` guard pages,
+  `mlock`/`MADV_DONTDUMP`/`MADV_WIPEONFORK` where available (`docs/UNSAFE.md`).
+- `LockedPageBuf` keeps KDF/stream scratch space out of the general allocator.
+- `GuardedSecret` recovers from mutex poisoning after a panic inside a read window.
+- All four non-crypto crates `forbid(unsafe_code)`.
+- `clippy::undocumented_unsafe_blocks` is denied workspace-wide.
+
+### 2. Construction layer
+
+- 2SKD combines PBKDF2-HMAC-SHA256 (>= 600k) with a 128-bit Secret Key via HKDF-SHA256,
+  salted by `vault_id || keyslot_id`.
+- CMT-4 key-committing AES-256-GCM binds `(key, nonce, aad_len, aad, tag)` before
+  decryption.
+- STREAM uses a 128-bit per-stream salt, a committed header, and index/finality-bound
+  chunk AAD.
+- Merkle trees use RFC 6962 odd-node promotion and bind `leaf_count` into the root,
+  preventing CVE-2012-2459-style duplication.
+- Shamir GF(256) uses branchless multiplication and Fermat inversion (no lookup
+  tables); duplicate/mixed-threshold shares are rejected.
+- OPAQUE uses Ristretto255 + TripleDH and returns session/export keys only through
+  `GuardedSecret`.
+- PQ pairing combines X25519 and ML-KEM-768 through HKDF with a transcript digest and
+  a six-digit SAS.
+
+### 3. Verification layer
+
+| Gate | Command | What it catches |
+|------|---------|-----------------|
+| Frozen vectors | `cargo test --test crypto_vectors` | Cross-platform byte drift |
+| Property tests | `cargo test --test proptest_crypto` | Malleability, binding, domain separation, subset recovery |
+| Hardening tests | `cargo test --test hardening` | Debug leaks, panic/poison, zeroization, malformed input, empty AAD |
+| Miri | `make miri` | Undefined behaviour in pure logic + fallback state machine |
+| ASan / TSan | `make sanitizers` | Heap misuse, data races in the guarded-secret path |
+| Fuzzing | `make fuzz`, nightly workflow | Parser panics and memory errors on arbitrary bytes |
+| Mutation testing | weekly `cargo-mutants` | Tests that do not actually constrain the code |
+| Coverage | CI `--fail-under-lines 80` | Unexercised error paths |
+| Timing harness | `cargo test --release --test timing` (ignored by default) | Large secret-dependent timing deltas |
+| rustfmt / clippy / rustdoc | `make verify` | Style, lint, and documentation drift |
+
+### 4. Supply-chain layer
+
+- `Cargo.lock` committed; CI builds `--locked`.
+- `cargo-deny` enforces an allowlisted license set, forbids wildcard deps and
+  `openssl`/`openssl-sys`, and rejects unknown registries/git sources.
+- RustSec audit runs on every push/PR; Dependabot groups weekly updates.
+- Releases are built with the `hardened` profile (`fat` LTO, one codegen unit,
+  `panic=abort`, overflow checks), attested with GitHub build provenance, and shipped
+  with a CycloneDX SBOM and SHA-256 manifest.
+- A scheduled job rebuilds the FFI artifacts from clean state and compares hashes.
+
+## Residual risks and open work
+
+1. **Timing evidence is statistical.** CI runners are noisy; the timing harness is
+   advisory and run on dedicated hardware where possible.
+2. **Memory hardening is best-effort.** `mlock` and `madvise` can fail or be ignored;
+   the design must not depend on them for correctness.
+3. **Panic policy.** The default release profile unwinds; only the `hardened` profile
+   aborts. FFI callers must be prepared for panics until the FFI layer installs an
+   unwind barrier.
+4. **Formal models trail the implementation.** Tamarin/TLA+ models describe the
+   protocol design; they do not prove the Rust code matches them.
+5. **Mutation score is currently informational.** The weekly job is advisory until a
+   baseline score is established.
+
+## Reproducing the case
+
+```bash
+make verify        # fmt + clippy + tests + docs + miri
+make sanitizers    # ASan + TSan
+make fuzz          # short local fuzz pass
+make coverage      # llvm-cov with an 80% line gate
+make mutants       # mutation testing (slow)
+make formal        # TLA+ model check
+```

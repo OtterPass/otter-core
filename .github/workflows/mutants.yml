@@ -1,0 +1,39 @@
+name: Mutation testing
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: mutants
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    name: cargo-mutants (otter-crypto)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # Mutation score is a review signal, not a merge gate: surviving mutants are triaged
+    # weekly and either covered by new tests or documented as equivalent.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-mutants
+      - uses: Swatinem/rust-cache@v2
+      - run: >
+          cargo mutants
+          --package otter-crypto
+          --timeout 240
+          --jobs 2
+          --output mutants.out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-report
+          path: mutants.out
+          if-no-files-found: ignore
