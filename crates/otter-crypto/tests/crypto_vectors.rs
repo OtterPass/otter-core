@@ -111,6 +111,7 @@ fn ot1_damm_vectors_match_frozen_json() {
         assert!(dbg_sk.contains("REDACTED"));
         assert_eq!(sk.to_ot1_stack().unwrap().as_str(), &case.ot1);
         assert_eq!(&*sk.to_ot1_string().unwrap(), &case.ot1);
+        SecretKey::verify_ot1_format(&case.ot1).unwrap();
 
         let parsed = SecretKey::parse_ot1(&case.ot1).unwrap();
         parsed.expose_read(|raw| assert_eq!(raw, &bytes)).unwrap();
@@ -137,6 +138,7 @@ fn shamir_gf256_vectors_match_frozen_json() {
         assert_eq!(actual_hex, expected.value_hex);
         assert_eq!(actual.to_ot1s_stack().unwrap().as_str(), &expected.ot1s);
         assert_eq!(&*actual.to_ot1s_string().unwrap(), &expected.ot1s);
+        ShamirShare::verify_ot1s_format(&expected.ot1s).unwrap();
         let parsed = ShamirShare::parse_ot1s(&expected.ot1s).unwrap();
         parsed
             .expose_value(|pv| actual.expose_value(|av| assert!(ct_eq(pv, av))).unwrap())
@@ -445,6 +447,8 @@ fn keyslot_envelope_cmt4_kc_aead_and_stream_encryption_work() {
             sess.open_in_place(item, n, b"otter:batch")?;
         }
         assert_eq!(batch, vec![b"row-1".to_vec(), b"row-2".to_vec()]);
+        let kc = sess.seal_kc(b"row-kc", b"otter:kc-batch")?;
+        assert_eq!(&*sess.open_kc(&kc, b"otter:kc-batch")?, b"row-kc");
         Ok(())
     })
     .unwrap();
@@ -529,8 +533,22 @@ fn opaque_rfc9807_registration_and_login_handshake_succeed() {
     let login_out = login_state.finish(&auth_root, &cred_resp).unwrap();
     let server_session_key = srv_login_state.finish(&login_out.finalization).unwrap();
 
-    assert!(ct_eq(&login_out.session_key, &server_session_key));
-    assert!(ct_eq(&export_reg, &login_out.export_key));
+    login_out
+        .session_key
+        .expose_read(|cli_k| {
+            server_session_key
+                .expose_read(|srv_k| assert!(ct_eq(cli_k, srv_k)))
+                .unwrap();
+        })
+        .unwrap();
+    export_reg
+        .expose_read(|r_k| {
+            login_out
+                .export_key
+                .expose_read(|l_k| assert!(ct_eq(r_k, l_k)))
+                .unwrap();
+        })
+        .unwrap();
 
     let wrong_root = DerivedKey::from_bytes([0x99; 32]).unwrap();
     let (bad_state, bad_req) = opaque_client_login_start(&wrong_root).unwrap();

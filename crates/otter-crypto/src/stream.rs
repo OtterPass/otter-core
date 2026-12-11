@@ -36,10 +36,13 @@ pub fn seal_stream<R: Read, W: Write>(
 
     let mut key_page = LockedPageBuf::new_zeroed(KEY_LEN)?;
     derive_stream_key_into(base_key, &stream_salt, key_page.as_mut_slice())?;
-    let header_tag =
-        compute_stream_header_commitment(key_page.as_slice(), &stream_salt, aad_len, base_aad);
-    let unbound = UnboundKey::new(&AES_256_GCM, key_page.as_slice())
+    let key_arr: &[u8; KEY_LEN] = key_page
+        .as_slice()
+        .try_into()
         .map_err(|_| CryptoError::OperationFailed)?;
+    let header_tag = compute_stream_header_commitment(key_arr, &stream_salt, aad_len, base_aad);
+    let unbound =
+        UnboundKey::new(&AES_256_GCM, key_arr).map_err(|_| CryptoError::OperationFailed)?;
     let cipher = LessSafeKey::new(unbound);
     drop(key_page);
 
@@ -127,13 +130,16 @@ pub fn open_stream<R: Read, W: Write>(
 
     let mut key_page = LockedPageBuf::new_zeroed(KEY_LEN)?;
     derive_stream_key_into(base_key, &stream_salt, key_page.as_mut_slice())?;
-    let expected_hdr =
-        compute_stream_header_commitment(key_page.as_slice(), &stream_salt, aad_len, base_aad);
+    let key_arr: &[u8; KEY_LEN] = key_page
+        .as_slice()
+        .try_into()
+        .map_err(|_| CryptoError::OperationFailed)?;
+    let expected_hdr = compute_stream_header_commitment(key_arr, &stream_salt, aad_len, base_aad);
     if !ct_eq(&expected_hdr, &actual_hdr) {
         return Err(CryptoError::OperationFailed);
     }
-    let unbound = UnboundKey::new(&AES_256_GCM, key_page.as_slice())
-        .map_err(|_| CryptoError::OperationFailed)?;
+    let unbound =
+        UnboundKey::new(&AES_256_GCM, key_arr).map_err(|_| CryptoError::OperationFailed)?;
     let cipher = LessSafeKey::new(unbound);
     drop(key_page);
 
@@ -206,16 +212,12 @@ fn derive_stream_key_into(
 }
 
 fn compute_stream_header_commitment(
-    stream_key: &[u8],
+    stream_key: &[u8; KEY_LEN],
     stream_salt: &[u8; STREAM_SALT_LEN],
     aad_len: u32,
     base_aad: &[u8],
 ) -> [u8; COMMITMENT_LEN] {
-    let mut key_arr = [0u8; KEY_LEN];
-    key_arr.copy_from_slice(stream_key);
-    let mut hasher = blake3::Hasher::new_keyed(&key_arr);
-    use zeroize::Zeroize;
-    key_arr.zeroize();
+    let mut hasher = blake3::Hasher::new_keyed(stream_key);
     hasher.update(b"otter:stream-hdr:");
     hasher.update(stream_salt);
     hasher.update(&aad_len.to_be_bytes());

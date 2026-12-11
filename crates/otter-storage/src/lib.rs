@@ -1,3 +1,10 @@
 //! Encrypted SQLite vault persistence, migrations, `.otterbak` archive codec, and importers.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(missing_debug_implementations)]
+
 pub use otter_vault::CryptoError;

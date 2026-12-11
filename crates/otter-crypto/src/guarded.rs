@@ -60,12 +60,14 @@ impl<const N: usize> fmt::Debug for GuardedSecret<N> {
 }
 
 impl<const N: usize> GuardedSecret<N> {
-    /// Allocates a guarded page for `N` secret bytes, copies `secret` into it, wipes `secret`,
-    /// and seals the page to `PROT_NONE`.
+    /// Allocates a guarded page for `N` secret bytes, copies `secret` into it, wipes `secret`
+    /// unconditionally (even on error), and seals the page to `PROT_NONE`.
     pub fn new(secret: &mut [u8; N]) -> Result<Self, CryptoError> {
         #[cfg(unix)]
         {
-            Self::new_unix(secret)
+            let res = Self::new_unix(secret);
+            secret.zeroize();
+            res
         }
         #[cfg(not(unix))]
         {

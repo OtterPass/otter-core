@@ -100,39 +100,49 @@ impl SecretKey {
         Ok(Zeroizing::new(self.to_ot1_stack()?.as_str().to_owned()))
     }
 
-    pub fn parse_ot1(input: &str) -> Result<Self, CryptoError> {
-        let mut clean = Zeroizing::new([0u8; 30]);
-        let mut clean_len = 0usize;
-        for b in input.bytes() {
-            if b == b'-' || b.is_ascii_whitespace() {
-                continue;
-            }
-            if !b.is_ascii() || clean_len >= clean.len() {
-                return Err(CryptoError::InvalidSecretKey);
-            }
-            clean[clean_len] = b.to_ascii_uppercase();
-            clean_len += 1;
-        }
+    /// Validates `OT1` syntax and GF(32) Damm checksum on the stack with zero allocations or OS syscalls.
+    pub fn verify_ot1_format(input: &str) -> Result<(), CryptoError> {
+        let mut key_bytes = Zeroizing::new([0u8; SECRET_KEY_LEN]);
+        decode_ot1_to_buf(input, &mut key_bytes)
+    }
 
-        if clean_len != 3 + TOTAL_BODY_CHARS || &clean[0..3] != b"OT1" {
+    pub fn parse_ot1(input: &str) -> Result<Self, CryptoError> {
+        let mut key_bytes = Zeroizing::new([0u8; SECRET_KEY_LEN]);
+        decode_ot1_to_buf(input, &mut key_bytes)?;
+        Self::from_bytes(*key_bytes)
+    }
+}
+
+fn decode_ot1_to_buf(input: &str, out: &mut [u8; SECRET_KEY_LEN]) -> Result<(), CryptoError> {
+    let mut clean = Zeroizing::new([0u8; 30]);
+    let mut clean_len = 0usize;
+    for b in input.bytes() {
+        if b == b'-' || b.is_ascii_whitespace() {
+            continue;
+        }
+        if !b.is_ascii() || clean_len >= clean.len() {
             return Err(CryptoError::InvalidSecretKey);
         }
-
-        let mut decoded = Zeroizing::new([0u8; TOTAL_BODY_CHARS]);
-        for (i, &b) in clean[3..3 + TOTAL_BODY_CHARS].iter().enumerate() {
-            decoded[i] = decode_crockford(b).ok_or(CryptoError::InvalidSecretKey)?;
-        }
-
-        let expected_check = damm_gf32_check(0x1F, &decoded[..PAYLOAD_CHARS]);
-        let actual_check = decoded[PAYLOAD_CHARS];
-        if !bool::from(expected_check.ct_eq(&actual_check)) {
-            return Err(CryptoError::InvalidChecksum);
-        }
-
-        let mut key_bytes = [0u8; SECRET_KEY_LEN];
-        decode_bytes_crockford(&decoded[..PAYLOAD_CHARS], &mut key_bytes)?;
-        Self::from_bytes(key_bytes)
+        clean[clean_len] = b.to_ascii_uppercase();
+        clean_len += 1;
     }
+
+    if clean_len != 3 + TOTAL_BODY_CHARS || &clean[0..3] != b"OT1" {
+        return Err(CryptoError::InvalidSecretKey);
+    }
+
+    let mut decoded = Zeroizing::new([0u8; TOTAL_BODY_CHARS]);
+    for (i, &b) in clean[3..3 + TOTAL_BODY_CHARS].iter().enumerate() {
+        decoded[i] = decode_crockford(b).ok_or(CryptoError::InvalidSecretKey)?;
+    }
+
+    let expected_check = damm_gf32_check(0x1F, &decoded[..PAYLOAD_CHARS]);
+    let actual_check = decoded[PAYLOAD_CHARS];
+    if !bool::from(expected_check.ct_eq(&actual_check)) {
+        return Err(CryptoError::InvalidChecksum);
+    }
+
+    decode_bytes_crockford(&decoded[..PAYLOAD_CHARS], out)
 }
 
 pub(crate) fn encode_bytes_crockford(src: &[u8], dst_symbols: &mut [u8]) {

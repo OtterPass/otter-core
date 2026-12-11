@@ -19,7 +19,11 @@ fn bench_otter_crypto(c: &mut Criterion) {
     let mut payload = vec![0xAB; 512];
     let nonce = seal_aes256_gcm_in_place(&key, &mut payload, aad).unwrap();
 
-    c.bench_function("ot1_parse_zero_alloc_damm_gf32", |b| {
+    c.bench_function("ot1_typo_check_zero_alloc_damm_gf32", |b| {
+        b.iter(|| SecretKey::verify_ot1_format(black_box(ot1.as_str())).unwrap());
+    });
+
+    c.bench_function("ot1_parse_guarded_page_damm_gf32", |b| {
         b.iter(|| SecretKey::parse_ot1(black_box(ot1.as_str())).unwrap());
     });
 

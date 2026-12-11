@@ -136,48 +136,62 @@ impl ShamirShare {
         Ok(Zeroizing::new(self.to_ot1s_stack()?.as_str().to_owned()))
     }
 
-    pub fn parse_ot1s(input: &str) -> Result<Self, CryptoError> {
-        let mut clean = Zeroizing::new([0u8; 34]);
-        let mut clean_len = 0usize;
-        for b in input.bytes() {
-            if b == b'-' || b.is_ascii_whitespace() {
-                continue;
-            }
-            if !b.is_ascii() || clean_len >= clean.len() {
-                return Err(CryptoError::InvalidSecretKey);
-            }
-            clean[clean_len] = b.to_ascii_uppercase();
-            clean_len += 1;
-        }
-
-        if clean_len != 4 + SHARE_TOTAL_BODY_CHARS || &clean[0..4] != b"OT1S" {
-            return Err(CryptoError::InvalidSecretKey);
-        }
-
-        let mut decoded = Zeroizing::new([0u8; SHARE_TOTAL_BODY_CHARS]);
-        for (i, &b) in clean[4..4 + SHARE_TOTAL_BODY_CHARS].iter().enumerate() {
-            decoded[i] = decode_crockford(b).ok_or(CryptoError::InvalidSecretKey)?;
-        }
-
-        let expected_check = damm_gf32_check(DAMM_SHARE_SEED, &decoded[..SHARE_PAYLOAD_CHARS]);
-        if !bool::from(expected_check.ct_eq(&decoded[SHARE_PAYLOAD_CHARS])) {
-            return Err(CryptoError::InvalidChecksum);
-        }
-
-        let mut wire = Zeroizing::new([0u8; SHARE_WIRE_LEN]);
-        decode_bytes_crockford(&decoded[..SHARE_PAYLOAD_CHARS], &mut *wire)?;
-
-        let threshold = (wire[0] >> 4) + 1;
-        let index = (wire[0] & 0x0F) + 1;
-        if !(MIN_SHARE_THRESHOLD..=MAX_SHARE_COUNT).contains(&threshold) || index > MAX_SHARE_COUNT
-        {
-            return Err(CryptoError::InvalidSecretKey);
-        }
-
-        let mut value = [0u8; SECRET_KEY_LEN];
-        value.copy_from_slice(&wire[1..]);
-        Self::from_raw(threshold, index, value)
+    /// Validates `OT1S` syntax and GF(32) Damm checksum on the stack with zero allocations or OS syscalls.
+    pub fn verify_ot1s_format(input: &str) -> Result<(), CryptoError> {
+        let mut value = Zeroizing::new([0u8; SECRET_KEY_LEN]);
+        let _ = decode_ot1s_to_buf(input, &mut value)?;
+        Ok(())
     }
+
+    pub fn parse_ot1s(input: &str) -> Result<Self, CryptoError> {
+        let mut value = Zeroizing::new([0u8; SECRET_KEY_LEN]);
+        let (threshold, index) = decode_ot1s_to_buf(input, &mut value)?;
+        Self::from_raw(threshold, index, *value)
+    }
+}
+
+fn decode_ot1s_to_buf(
+    input: &str,
+    out_value: &mut [u8; SECRET_KEY_LEN],
+) -> Result<(u8, u8), CryptoError> {
+    let mut clean = Zeroizing::new([0u8; 34]);
+    let mut clean_len = 0usize;
+    for b in input.bytes() {
+        if b == b'-' || b.is_ascii_whitespace() {
+            continue;
+        }
+        if !b.is_ascii() || clean_len >= clean.len() {
+            return Err(CryptoError::InvalidSecretKey);
+        }
+        clean[clean_len] = b.to_ascii_uppercase();
+        clean_len += 1;
+    }
+
+    if clean_len != 4 + SHARE_TOTAL_BODY_CHARS || &clean[0..4] != b"OT1S" {
+        return Err(CryptoError::InvalidSecretKey);
+    }
+
+    let mut decoded = Zeroizing::new([0u8; SHARE_TOTAL_BODY_CHARS]);
+    for (i, &b) in clean[4..4 + SHARE_TOTAL_BODY_CHARS].iter().enumerate() {
+        decoded[i] = decode_crockford(b).ok_or(CryptoError::InvalidSecretKey)?;
+    }
+
+    let expected_check = damm_gf32_check(DAMM_SHARE_SEED, &decoded[..SHARE_PAYLOAD_CHARS]);
+    if !bool::from(expected_check.ct_eq(&decoded[SHARE_PAYLOAD_CHARS])) {
+        return Err(CryptoError::InvalidChecksum);
+    }
+
+    let mut wire = Zeroizing::new([0u8; SHARE_WIRE_LEN]);
+    decode_bytes_crockford(&decoded[..SHARE_PAYLOAD_CHARS], &mut *wire)?;
+
+    let threshold = (wire[0] >> 4) + 1;
+    let index = (wire[0] & 0x0F) + 1;
+    if !(MIN_SHARE_THRESHOLD..=MAX_SHARE_COUNT).contains(&threshold) || index > MAX_SHARE_COUNT {
+        return Err(CryptoError::InvalidSecretKey);
+    }
+
+    out_value.copy_from_slice(&wire[1..]);
+    Ok((threshold, index))
 }
 
 pub fn split_secret_key(
@@ -189,12 +203,13 @@ pub fn split_secret_key(
         return Err(CryptoError::InvalidInput);
     }
 
-    let mut coeffs = Zeroizing::new(vec![0u8; usize::from(threshold - 1) * SECRET_KEY_LEN]);
+    let coeff_len = usize::from(threshold - 1) * SECRET_KEY_LEN;
+    let mut coeffs = Zeroizing::new([0u8; (MAX_SHARE_COUNT as usize - 1) * SECRET_KEY_LEN]);
     SystemRandom::new()
-        .fill(&mut coeffs)
+        .fill(&mut coeffs[..coeff_len])
         .map_err(|_| CryptoError::OperationFailed)?;
 
-    split_with_coeffs(secret_key, threshold, share_count, &coeffs)
+    split_with_coeffs(secret_key, threshold, share_count, &coeffs[..coeff_len])
 }
 
 pub fn split_with_coeffs(

@@ -10,9 +10,22 @@ use opaque_ke::{
     Ristretto255, ServerLogin, ServerLoginParameters, ServerRegistration, ServerSetup, TripleDh,
 };
 use ring::rand::{SecureRandom, SystemRandom};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::{error::CryptoError, kdf::DerivedKey};
+use crate::{error::CryptoError, guarded::GuardedSecret, kdf::DerivedKey};
+
+pub const OPAQUE_KEY_LEN: usize = 64;
+
+fn seal_opaque_secret(raw: &[u8]) -> Result<GuardedSecret<OPAQUE_KEY_LEN>, CryptoError> {
+    if raw.len() != OPAQUE_KEY_LEN {
+        return Err(CryptoError::OperationFailed);
+    }
+    let mut buf = [0u8; OPAQUE_KEY_LEN];
+    buf.copy_from_slice(raw);
+    let guarded = GuardedSecret::new(&mut buf);
+    buf.zeroize();
+    guarded
+}
 
 struct RingRng(SystemRandom);
 
@@ -156,14 +169,17 @@ impl ServerLoginState {
             .map_err(|_| CryptoError::InvalidInput)
     }
 
-    pub fn finish(self, finalization_bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    pub fn finish(
+        self,
+        finalization_bytes: &[u8],
+    ) -> Result<GuardedSecret<OPAQUE_KEY_LEN>, CryptoError> {
         let fin = CredentialFinalization::deserialize(finalization_bytes)
             .map_err(|_| CryptoError::InvalidInput)?;
         let res = self
             .0
             .finish(fin, ServerLoginParameters::default())
             .map_err(|_| CryptoError::OperationFailed)?;
-        Ok(Zeroizing::new(res.session_key.to_vec()))
+        seal_opaque_secret(&res.session_key)
     }
 }
 
@@ -202,7 +218,7 @@ impl ClientRegState {
         self,
         sync_auth_root: &DerivedKey,
         response_bytes: &[u8],
-    ) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), CryptoError> {
+    ) -> Result<(Vec<u8>, GuardedSecret<OPAQUE_KEY_LEN>), CryptoError> {
         let resp = RegistrationResponse::deserialize(response_bytes)
             .map_err(|_| CryptoError::InvalidInput)?;
         let mut rng = RingRng::try_new()?;
@@ -218,7 +234,7 @@ impl ClientRegState {
         })??;
         Ok((
             res.message.serialize().to_vec(),
-            Zeroizing::new(res.export_key.to_vec()),
+            seal_opaque_secret(&res.export_key)?,
         ))
     }
 }
@@ -233,16 +249,16 @@ impl fmt::Debug for ClientLoginState {
 
 pub struct OpaqueLoginOutput {
     pub finalization: Vec<u8>,
-    pub session_key: Zeroizing<Vec<u8>>,
-    pub export_key: Zeroizing<Vec<u8>>,
+    pub session_key: GuardedSecret<OPAQUE_KEY_LEN>,
+    pub export_key: GuardedSecret<OPAQUE_KEY_LEN>,
 }
 
 impl fmt::Debug for OpaqueLoginOutput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpaqueLoginOutput")
             .field("finalization_len", &self.finalization.len())
-            .field("session_key", &"[REDACTED]")
-            .field("export_key", &"[REDACTED]")
+            .field("session_key", &self.session_key)
+            .field("export_key", &self.export_key)
             .finish()
     }
 }
@@ -290,8 +306,8 @@ impl ClientLoginState {
         })??;
         Ok(OpaqueLoginOutput {
             finalization: res.message.serialize().to_vec(),
-            session_key: Zeroizing::new(res.session_key.to_vec()),
-            export_key: Zeroizing::new(res.export_key.to_vec()),
+            session_key: seal_opaque_secret(&res.session_key)?,
+            export_key: seal_opaque_secret(&res.export_key)?,
         })
     }
 }

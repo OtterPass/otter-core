@@ -43,7 +43,7 @@ pub use merkle::{
 };
 pub use opaque_auth::{
     opaque_client_login_start, opaque_client_register_start, ClientLoginState, ClientRegState,
-    OpaqueLoginOutput, OpaqueServerKeypair, OtterOpaqueSuite, ServerLoginState,
+    OpaqueLoginOutput, OpaqueServerKeypair, OtterOpaqueSuite, ServerLoginState, OPAQUE_KEY_LEN,
 };
 pub use passkeys::{
     generate_passkey_pkcs8, passkey_public_key, sign_passkey_assertion, PasskeyAlgorithm,

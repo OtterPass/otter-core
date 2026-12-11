@@ -54,7 +54,7 @@ impl MerkleTree {
     pub fn build(
         merkle_key: &DerivedKey,
         leaves: &[[u8; DIGEST_LEN]],
-    ) -> Result<Self, crate::error::CryptoError> {
+    ) -> Result<Self, CryptoError> {
         merkle_key.expose_read(|key| {
             let leaf_count = leaves.len() as u64;
             if leaves.is_empty() {
@@ -66,7 +66,10 @@ impl MerkleTree {
                 };
             }
 
-            let mut levels = Vec::new();
+            let node_base = init_node_hasher(key);
+            let mut levels = Vec::with_capacity(
+                usize::BITS as usize - leaves.len().leading_zeros() as usize + 1,
+            );
             levels.push(leaves.to_vec());
 
             while let Some(current) = levels.last() {
@@ -76,7 +79,7 @@ impl MerkleTree {
                 let mut next = Vec::with_capacity(current.len().div_ceil(2));
                 for pair in current.chunks(2) {
                     if pair.len() == 2 {
-                        next.push(hash_pair(key, &pair[0], &pair[1]));
+                        next.push(hash_pair_with_base(&node_base, &pair[0], &pair[1]));
                     } else {
                         next.push(pair[0]);
                     }
@@ -152,6 +155,7 @@ pub fn verify_inclusion(
 
     let mut step_cursor = 0usize;
     let res = merkle_key.expose_read(|key| {
+        let node_base = init_node_hasher(key);
         let mut current = *leaf;
         while level_len > 1 {
             if idx % 2 == 0 {
@@ -161,7 +165,7 @@ pub fn verify_inclusion(
                         _ => return false,
                     };
                     step_cursor += 1;
-                    current = hash_pair(key, &current, &step.sibling);
+                    current = hash_pair_with_base(&node_base, &current, &step.sibling);
                 }
             } else {
                 let step = match proof.steps.get(step_cursor) {
@@ -169,7 +173,7 @@ pub fn verify_inclusion(
                     _ => return false,
                 };
                 step_cursor += 1;
-                current = hash_pair(key, &step.sibling, &current);
+                current = hash_pair_with_base(&node_base, &step.sibling, &current);
             }
             idx /= 2;
             level_len = level_len.div_ceil(2);
@@ -185,13 +189,23 @@ pub fn verify_inclusion(
 }
 
 #[inline]
-fn hash_pair(
-    key: &[u8; DIGEST_LEN],
+fn init_node_hasher(key: &[u8; DIGEST_LEN]) -> blake3::Hasher {
+    let mut kdf = blake3::Hasher::new_keyed(key);
+    kdf.update(b"otter:merkle-node-key:");
+    let mut node_key = *kdf.finalize().as_bytes();
+    let hasher = blake3::Hasher::new_keyed(&node_key);
+    use zeroize::Zeroize;
+    node_key.zeroize();
+    hasher
+}
+
+#[inline]
+fn hash_pair_with_base(
+    base: &blake3::Hasher,
     left: &[u8; DIGEST_LEN],
     right: &[u8; DIGEST_LEN],
 ) -> [u8; DIGEST_LEN] {
-    let mut hasher = blake3::Hasher::new_keyed(key);
-    hasher.update(b"otter:merkle-node:");
+    let mut hasher = base.clone();
     hasher.update(left);
     hasher.update(right);
     *hasher.finalize().as_bytes()

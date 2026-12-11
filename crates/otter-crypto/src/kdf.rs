@@ -158,11 +158,24 @@ pub fn derive_master_keys_2skd(
         k_pw,
     );
 
-    let mut sk_salt = Vec::with_capacity(vault_id.len() + keyslot_id.len());
-    sk_salt.extend_from_slice(vault_id);
-    sk_salt.extend_from_slice(keyslot_id);
+    let total_salt_len = vault_id
+        .len()
+        .checked_add(keyslot_id.len())
+        .ok_or(CryptoError::InvalidInput)?;
+    let mut stack_salt = [0u8; 128];
+    let mut heap_salt = Vec::new();
+    let sk_salt: &[u8] = if total_salt_len <= stack_salt.len() {
+        stack_salt[..vault_id.len()].copy_from_slice(vault_id);
+        stack_salt[vault_id.len()..total_salt_len].copy_from_slice(keyslot_id);
+        &stack_salt[..total_salt_len]
+    } else {
+        heap_salt.reserve_exact(total_salt_len);
+        heap_salt.extend_from_slice(vault_id);
+        heap_salt.extend_from_slice(keyslot_id);
+        &heap_salt
+    };
     secret_key.expose_read(|sk_raw| {
-        let prk = hkdf::Salt::new(HKDF_SHA256, &sk_salt).extract(sk_raw);
+        let prk = hkdf::Salt::new(HKDF_SHA256, sk_salt).extract(sk_raw);
         expand_prk_into(&prk, b"otter:secret-key", k_sk)
     })??;
 

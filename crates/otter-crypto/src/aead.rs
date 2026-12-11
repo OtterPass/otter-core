@@ -153,7 +153,7 @@ pub fn open_aes256_gcm_in_place(
 /// Expanded `AES-256-GCM` session reusing a single key schedule across batched items.
 pub struct Aes256GcmSession<'a> {
     key: LessSafeKey,
-    _marker: std::marker::PhantomData<&'a DerivedKey>,
+    key_bytes: &'a [u8; 32],
 }
 
 impl std::fmt::Debug for Aes256GcmSession<'_> {
@@ -207,6 +207,59 @@ impl Aes256GcmSession<'_> {
         in_out.truncate(pt_len);
         Ok(())
     }
+
+    pub fn seal_kc(&self, plaintext: &[u8], aad: &[u8]) -> Result<CommittedSealedBox, CryptoError> {
+        let aad_len = u32::try_from(aad.len()).map_err(|_| CryptoError::InvalidInput)?;
+        if aad_len == 0 {
+            return Err(CryptoError::InvalidInput);
+        }
+        let cap = plaintext
+            .len()
+            .checked_add(GCM_TAG_LEN)
+            .ok_or(CryptoError::InvalidInput)?;
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        SystemRandom::new()
+            .fill(&mut nonce_bytes)
+            .map_err(|_| CryptoError::OperationFailed)?;
+
+        let mut buffer = Vec::with_capacity(cap);
+        buffer.extend_from_slice(plaintext);
+        self.key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(aad),
+                &mut buffer,
+            )
+            .map_err(|_| CryptoError::OperationFailed)?;
+        let gcm_tag = buffer
+            .get(buffer.len().saturating_sub(GCM_TAG_LEN)..)
+            .ok_or(CryptoError::OperationFailed)?;
+        let commitment = compute_cmt4_raw(self.key_bytes, nonce_bytes, aad_len, aad, gcm_tag);
+        Ok(CommittedSealedBox {
+            nonce: nonce_bytes,
+            commitment,
+            ciphertext: buffer,
+        })
+    }
+
+    pub fn open_kc(
+        &self,
+        box_kc: &CommittedSealedBox,
+        aad: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        let aad_len = u32::try_from(aad.len()).map_err(|_| CryptoError::InvalidInput)?;
+        if aad_len == 0 || box_kc.ciphertext.len() < GCM_TAG_LEN {
+            return Err(CryptoError::InvalidInput);
+        }
+        let gcm_tag = &box_kc.ciphertext[box_kc.ciphertext.len() - GCM_TAG_LEN..];
+        let expected = compute_cmt4_raw(self.key_bytes, box_kc.nonce, aad_len, aad, gcm_tag);
+        if !ct_eq(&expected, &box_kc.commitment) {
+            return Err(CryptoError::OperationFailed);
+        }
+        let mut buffer = box_kc.ciphertext.clone();
+        self.open_in_place(&mut buffer, box_kc.nonce, aad)?;
+        Ok(Zeroizing::new(buffer))
+    }
 }
 
 /// Executes `f` against one expanded `AES-256-GCM` key inside a single `PROT_READ` window.
@@ -219,7 +272,7 @@ pub fn with_aes256_gcm_session<R>(
             UnboundKey::new(&AES_256_GCM, key_bytes).map_err(|_| CryptoError::InvalidInput)?;
         let session = Aes256GcmSession {
             key: LessSafeKey::new(unbound),
-            _marker: std::marker::PhantomData,
+            key_bytes,
         };
         f(&session)
     })?
