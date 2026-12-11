@@ -7,6 +7,7 @@ members = [
     "crates/otter-sync-client",
     "crates/otter-ffi",
 ]
+exclude = ["crates/otter-crypto/fuzz"]
 
 [workspace.package]
 version = "0.1.0"

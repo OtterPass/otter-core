@@ -1,9 +1,3 @@
-//! Chunked `AES-256-GCM-STREAM` authenticated encryption for large backups and attachments.
-//!
-//! Each `64 KiB` chunk binds `(stream_prefix_4 || chunk_idx_8)` as a unique nonce and
-//! `b"otter:stream:" || chunk_idx_be || is_final_u8 || base_aad` into AAD, guaranteeing $O(1)$
-//! RAM usage and detecting truncation, reordering, or trailing bytes.
-
 use std::io::{Read, Write};
 
 use ring::{
@@ -13,17 +7,19 @@ use ring::{
 use zeroize::Zeroizing;
 
 use crate::{
-    aead::{open_aes256_gcm_in_place, NONCE_LEN},
+    aead::{open_aes256_gcm_in_place, COMMITMENT_LEN, NONCE_LEN},
     error::CryptoError,
-    kdf::DerivedKey,
+    kdf::{DerivedKey, KEY_LEN},
+    memory::ct_eq,
 };
 
 pub const STREAM_CHUNK_SIZE: usize = 64 * 1024;
-const STREAM_PREFIX_LEN: usize = 4;
+const STREAM_SALT_LEN: usize = 16;
 
-/// Encrypts `reader` into `writer` using 64 KiB `AES-256-GCM-STREAM` chunks.
+/// Encrypts `reader` into `writer` with a 128-bit per-stream salt, derived ephemeral stream key,
+/// CMT-4 header commitment, and 64 KiB `AES-256-GCM-STREAM` chunks.
 pub fn seal_stream<R: Read, W: Write>(
-    key: &DerivedKey,
+    base_key: &DerivedKey,
     mut reader: R,
     mut writer: W,
     base_aad: &[u8],
@@ -32,12 +28,19 @@ pub fn seal_stream<R: Read, W: Write>(
         return Err(CryptoError::InvalidInput);
     }
 
-    let mut prefix = [0u8; STREAM_PREFIX_LEN];
+    let mut stream_salt = [0u8; STREAM_SALT_LEN];
     SystemRandom::new()
-        .fill(&mut prefix)
+        .fill(&mut stream_salt)
+        .map_err(|_| CryptoError::OperationFailed)?;
+
+    let stream_key = derive_stream_key(base_key, &stream_salt)?;
+    let header_tag = compute_stream_header_commitment(&stream_key, &stream_salt, base_aad)?;
+
+    writer
+        .write_all(&stream_salt)
         .map_err(|_| CryptoError::OperationFailed)?;
     writer
-        .write_all(&prefix)
+        .write_all(&header_tag)
         .map_err(|_| CryptoError::OperationFailed)?;
 
     let mut read_buf = Zeroizing::new(vec![0u8; STREAM_CHUNK_SIZE]);
@@ -58,8 +61,8 @@ pub fn seal_stream<R: Read, W: Write>(
         work_buf.clear();
         work_buf.extend_from_slice(&read_buf[..filled]);
         build_stream_aad(&mut aad_buf, chunk_idx, is_final, base_aad);
-        let nonce = make_chunk_nonce(&prefix, chunk_idx);
-        seal_chunk_in_place(key, &mut work_buf, nonce, &aad_buf)?;
+        let nonce = make_chunk_nonce(chunk_idx);
+        seal_chunk_in_place(&stream_key, &mut work_buf, nonce, &aad_buf)?;
 
         let frame_len = (work_buf.len() as u32).to_be_bytes();
         writer
@@ -80,9 +83,9 @@ pub fn seal_stream<R: Read, W: Write>(
     Ok(())
 }
 
-/// Decrypts an `AES-256-GCM-STREAM` payload, rejecting truncation, reordering, or trailing data.
+/// Decrypts an `AES-256-GCM-STREAM`, verifying CMT-4 header commitment, chunk order, and final chunk.
 pub fn open_stream<R: Read, W: Write>(
-    key: &DerivedKey,
+    base_key: &DerivedKey,
     mut reader: R,
     mut writer: W,
     base_aad: &[u8],
@@ -91,10 +94,20 @@ pub fn open_stream<R: Read, W: Write>(
         return Err(CryptoError::InvalidInput);
     }
 
-    let mut prefix = [0u8; STREAM_PREFIX_LEN];
+    let mut stream_salt = [0u8; STREAM_SALT_LEN];
     reader
-        .read_exact(&mut prefix)
+        .read_exact(&mut stream_salt)
         .map_err(|_| CryptoError::OperationFailed)?;
+    let mut actual_hdr = [0u8; COMMITMENT_LEN];
+    reader
+        .read_exact(&mut actual_hdr)
+        .map_err(|_| CryptoError::OperationFailed)?;
+
+    let stream_key = derive_stream_key(base_key, &stream_salt)?;
+    let expected_hdr = compute_stream_header_commitment(&stream_key, &stream_salt, base_aad)?;
+    if !ct_eq(&expected_hdr, &actual_hdr) {
+        return Err(CryptoError::OperationFailed);
+    }
 
     let mut len_buf = [0u8; 4];
     if read_exact_or_eof(&mut reader, &mut len_buf)? != 4 {
@@ -121,8 +134,8 @@ pub fn open_stream<R: Read, W: Write>(
         let is_final = u8::from(read_exact_or_eof(&mut reader, &mut next_probe)? == 0);
 
         build_stream_aad(&mut aad_buf, chunk_idx, is_final, base_aad);
-        let nonce = make_chunk_nonce(&prefix, chunk_idx);
-        open_aes256_gcm_in_place(key, &mut work_buf, nonce, &aad_buf)?;
+        let nonce = make_chunk_nonce(chunk_idx);
+        open_aes256_gcm_in_place(&stream_key, &mut work_buf, nonce, &aad_buf)?;
 
         writer
             .write_all(&work_buf)
@@ -141,6 +154,34 @@ pub fn open_stream<R: Read, W: Write>(
     Ok(())
 }
 
+fn derive_stream_key(
+    base_key: &DerivedKey,
+    stream_salt: &[u8; STREAM_SALT_LEN],
+) -> Result<DerivedKey, CryptoError> {
+    let raw: [u8; KEY_LEN] = base_key.expose_read(|kb| {
+        let mut hasher = blake3::Hasher::new_keyed(kb);
+        hasher.update(b"otter:stream-key:");
+        hasher.update(stream_salt);
+        *hasher.finalize().as_bytes()
+    })?;
+    DerivedKey::from_bytes(raw)
+}
+
+fn compute_stream_header_commitment(
+    stream_key: &DerivedKey,
+    stream_salt: &[u8; STREAM_SALT_LEN],
+    base_aad: &[u8],
+) -> Result<[u8; COMMITMENT_LEN], CryptoError> {
+    stream_key.expose_read(|kb| {
+        let mut hasher = blake3::Hasher::new_keyed(kb);
+        hasher.update(b"otter:stream-hdr:");
+        hasher.update(stream_salt);
+        hasher.update(&(base_aad.len() as u32).to_be_bytes());
+        hasher.update(base_aad);
+        *hasher.finalize().as_bytes()
+    })
+}
+
 fn seal_chunk_in_place(
     key: &DerivedKey,
     buf: &mut Vec<u8>,
@@ -155,10 +196,11 @@ fn seal_chunk_in_place(
     })?
 }
 
-fn make_chunk_nonce(prefix: &[u8; STREAM_PREFIX_LEN], chunk_idx: u64) -> [u8; NONCE_LEN] {
+// Ephemeral per-stream `stream_key` allows monotonic 0-based chunk nonces with zero multi-stream collision risk.
+#[inline]
+fn make_chunk_nonce(chunk_idx: u64) -> [u8; NONCE_LEN] {
     let mut nonce = [0u8; NONCE_LEN];
-    nonce[..STREAM_PREFIX_LEN].copy_from_slice(prefix);
-    nonce[STREAM_PREFIX_LEN..].copy_from_slice(&chunk_idx.to_be_bytes());
+    nonce[4..].copy_from_slice(&chunk_idx.to_be_bytes());
     nonce
 }
 

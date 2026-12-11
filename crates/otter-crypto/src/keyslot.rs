@@ -1,5 +1,3 @@
-//! Fixed-size padded keyslot envelopes (duress-indistinguishable) and tamper-evident HMAC audit chaining.
-
 use ring::{
     hmac,
     rand::{SecureRandom, SystemRandom},
@@ -12,7 +10,6 @@ use crate::{
     kdf::{DerivedKey, KEY_LEN},
 };
 
-/// Constant plaintext size for every keyslot frame (`slot_kind + flags + payload_len + payload + CSPRNG padding`).
 pub const KEYSLOT_FRAME_LEN: usize = 512;
 const KEYSLOT_HEADER_LEN: usize = 4;
 const MAX_KEYSLOT_PAYLOAD_LEN: usize = KEYSLOT_FRAME_LEN - KEYSLOT_HEADER_LEN;
@@ -38,7 +35,6 @@ impl KeyslotKind {
     }
 }
 
-/// Seals a `DEK` / secret payload into an indistinguishable fixed-512-byte padded AEAD frame.
 pub fn seal_keyslot_frame(
     wrapping_key: &DerivedKey,
     kind: KeyslotKind,
@@ -65,7 +61,6 @@ pub fn seal_keyslot_frame(
     seal_aes256_gcm(wrapping_key, frame.as_ref(), aad)
 }
 
-/// Opens a fixed-size keyslot frame, returning `(kind, flags, payload)`.
 pub fn open_keyslot_frame(
     wrapping_key: &DerivedKey,
     sealed: &SealedBox,
@@ -90,7 +85,21 @@ pub fn open_keyslot_frame(
     ))
 }
 
-/// Computes the next HMAC-chained audit log tag anchored by `MerkleIntegrityKey`.
+/// Unwraps a 32-byte key from a keyslot directly into a guarded [`DerivedKey`] page.
+pub fn open_keyslot_to_derived_key(
+    wrapping_key: &DerivedKey,
+    sealed: &SealedBox,
+    aad: &[u8],
+) -> Result<(KeyslotKind, u8, DerivedKey), CryptoError> {
+    let (kind, flags, payload) = open_keyslot_frame(wrapping_key, sealed, aad)?;
+    if payload.len() != KEY_LEN {
+        return Err(CryptoError::OperationFailed);
+    }
+    let mut raw = [0u8; KEY_LEN];
+    raw.copy_from_slice(&payload);
+    Ok((kind, flags, DerivedKey::from_bytes(raw)?))
+}
+
 pub fn compute_audit_chain_mac(
     merkle_integrity_key: &DerivedKey,
     prev_mac: &[u8; KEY_LEN],

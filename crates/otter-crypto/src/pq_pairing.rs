@@ -1,5 +1,3 @@
-//! Post-Quantum Hybrid Key Exchange (`ML-KEM-768` FIPS 203 + `X25519`) for QR device pairing and sync transport.
-
 use std::fmt;
 
 use ml_kem::{
@@ -81,7 +79,6 @@ impl HybridPairingInitiator {
         }
     }
 
-    /// Completes hybrid PQ+classical key agreement and outputs `(aead_key, 6-digit SAS)`.
     pub fn complete(
         self,
         peer_bundle: &HybridCiphertextBundle,
@@ -92,15 +89,21 @@ impl HybridPairingInitiator {
         let ct: Ciphertext = ct_arr;
         let pq_ss = Zeroizing::new(self.mlkem_dk.decapsulate(&ct));
 
+        let transcript = compute_transcript_digest(
+            &self.x25519_pub,
+            &peer_bundle.x25519_public,
+            &self.mlkem_ek_bytes,
+            &peer_bundle.mlkem_ciphertext,
+        );
+
         let peer_x25519 = UnparsedPublicKey::new(&X25519, &peer_bundle.x25519_public);
         agreement::agree_ephemeral(self.x25519_priv, &peer_x25519, |x25519_ss| {
-            combine_hybrid_secrets(x25519_ss, pq_ss.as_slice(), session_nonce)
+            combine_hybrid_secrets(x25519_ss, pq_ss.as_slice(), &transcript, session_nonce)
         })
         .map_err(|_| CryptoError::OperationFailed)?
     }
 }
 
-/// Responder encapsulates against initiator's public bundle, returning `(ciphertext_bundle, aead_key, 6-digit SAS)`.
 pub fn respond_hybrid_pairing(
     initiator_bundle: &HybridPublicBundle,
     session_nonce: &[u8],
@@ -120,33 +123,62 @@ pub fn respond_hybrid_pairing(
     let mut x25519_public = [0u8; 32];
     x25519_public.copy_from_slice(my_pub_bytes.as_ref());
 
+    let mlkem_ciphertext = pq_ct.as_slice().to_vec();
+    let transcript = compute_transcript_digest(
+        &initiator_bundle.x25519_public,
+        &x25519_public,
+        &initiator_bundle.mlkem_encapsulation_key,
+        &mlkem_ciphertext,
+    );
+
     let peer_x25519 = UnparsedPublicKey::new(&X25519, &initiator_bundle.x25519_public);
     let (derived_key, sas) = agreement::agree_ephemeral(my_priv, &peer_x25519, |x25519_ss| {
-        combine_hybrid_secrets(x25519_ss, pq_ss.as_slice(), session_nonce)
+        combine_hybrid_secrets(x25519_ss, pq_ss.as_slice(), &transcript, session_nonce)
     })
     .map_err(|_| CryptoError::OperationFailed)??;
 
     Ok((
         HybridCiphertextBundle {
             x25519_public,
-            mlkem_ciphertext: pq_ct.as_slice().to_vec(),
+            mlkem_ciphertext,
         },
         derived_key,
         sas,
     ))
 }
 
+fn compute_transcript_digest(
+    init_x25519: &[u8; 32],
+    resp_x25519: &[u8; 32],
+    mlkem_ek: &[u8],
+    mlkem_ct: &[u8],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"otter:pq-transcript:");
+    hasher.update(init_x25519);
+    hasher.update(resp_x25519);
+    hasher.update(&(mlkem_ek.len() as u32).to_be_bytes());
+    hasher.update(mlkem_ek);
+    hasher.update(&(mlkem_ct.len() as u32).to_be_bytes());
+    hasher.update(mlkem_ct);
+    *hasher.finalize().as_bytes()
+}
+
 fn combine_hybrid_secrets(
     x25519_ss: &[u8],
     mlkem_ss: &[u8],
+    transcript_digest: &[u8; 32],
     session_nonce: &[u8],
 ) -> Result<(DerivedKey, String), CryptoError> {
     if session_nonce.is_empty() {
         return Err(CryptoError::InvalidInput);
     }
-    let mut ikm = Zeroizing::new(Vec::with_capacity(x25519_ss.len() + mlkem_ss.len()));
+    let mut ikm = Zeroizing::new(Vec::with_capacity(
+        x25519_ss.len() + mlkem_ss.len() + transcript_digest.len(),
+    ));
     ikm.extend_from_slice(x25519_ss);
     ikm.extend_from_slice(mlkem_ss);
+    ikm.extend_from_slice(transcript_digest);
 
     let prk = Salt::new(HKDF_SHA256, session_nonce).extract(&ikm);
     let mut key_raw = [0u8; KEY_LEN];

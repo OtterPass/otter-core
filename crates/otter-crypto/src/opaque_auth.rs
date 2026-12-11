@@ -1,5 +1,3 @@
-//! OPAQUE (`RFC 9807`, `Ristretto255-SHA512`) PAKE handshake keyed by `SyncAuthRoot`.
-
 use std::fmt;
 
 use opaque_ke::{
@@ -19,8 +17,12 @@ use crate::{error::CryptoError, kdf::DerivedKey};
 struct RingRng(SystemRandom);
 
 impl RingRng {
-    fn new() -> Self {
-        Self(SystemRandom::new())
+    fn try_new() -> Result<Self, CryptoError> {
+        let rng = SystemRandom::new();
+        let mut probe = [0u8; 1];
+        rng.fill(&mut probe)
+            .map_err(|_| CryptoError::OperationFailed)?;
+        Ok(Self(rng))
     }
 }
 
@@ -38,20 +40,21 @@ impl RngCore for RingRng {
     }
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        assert!(self.0.fill(dest).is_ok(), "OS CSPRNG unavailable");
+        if self.0.fill(dest).is_err() {
+            std::process::abort();
+        }
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), opaque_ke::rand::Error> {
         self.0.fill(dest).map_err(|_| {
-            opaque_ke::rand::Error::from(std::num::NonZeroU32::new(1).expect("non-zero error code"))
+            let code = std::num::NonZeroU32::MIN;
+            opaque_ke::rand::Error::from(code)
         })
     }
 }
 
 impl CryptoRng for RingRng {}
 
-/// Otter OPAQUE cipher suite (`Ristretto255` + `SHA-512` + `Identity` KSF because `SyncAuthRoot`
-/// is already `2SKD`-stretched via `PBKDF2-HMAC-SHA256` and the 128-bit `OT1` Secret Key).
 #[derive(Debug)]
 pub struct OtterOpaqueSuite;
 
@@ -70,9 +73,9 @@ impl fmt::Debug for OpaqueServerKeypair {
 }
 
 impl OpaqueServerKeypair {
-    pub fn generate() -> Self {
-        let mut rng = RingRng::new();
-        Self(ServerSetup::<OtterOpaqueSuite>::new(&mut rng))
+    pub fn generate() -> Result<Self, CryptoError> {
+        let mut rng = RingRng::try_new()?;
+        Ok(Self(ServerSetup::<OtterOpaqueSuite>::new(&mut rng)))
     }
 
     pub fn serialize(&self) -> Vec<u8> {
@@ -119,7 +122,7 @@ impl OpaqueServerKeypair {
         };
         let req = CredentialRequest::deserialize(credential_request_bytes)
             .map_err(|_| CryptoError::InvalidInput)?;
-        let mut rng = RingRng::new();
+        let mut rng = RingRng::try_new()?;
         let res = ServerLogin::start(
             &mut rng,
             &self.0,
@@ -143,6 +146,16 @@ impl fmt::Debug for ServerLoginState {
 }
 
 impl ServerLoginState {
+    pub fn serialize(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.0.serialize().to_vec())
+    }
+
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, CryptoError> {
+        ServerLogin::<OtterOpaqueSuite>::deserialize(bytes)
+            .map(Self)
+            .map_err(|_| CryptoError::InvalidInput)
+    }
+
     pub fn finish(self, finalization_bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         let fin = CredentialFinalization::deserialize(finalization_bytes)
             .map_err(|_| CryptoError::InvalidInput)?;
@@ -165,7 +178,7 @@ impl fmt::Debug for ClientRegState {
 pub fn opaque_client_register_start(
     sync_auth_root: &DerivedKey,
 ) -> Result<(ClientRegState, Vec<u8>), CryptoError> {
-    let mut rng = RingRng::new();
+    let mut rng = RingRng::try_new()?;
     let res = sync_auth_root.expose_read(|auth_bytes| {
         ClientRegistration::<OtterOpaqueSuite>::start(&mut rng, auth_bytes)
             .map_err(|_| CryptoError::OperationFailed)
@@ -175,6 +188,16 @@ pub fn opaque_client_register_start(
 }
 
 impl ClientRegState {
+    pub fn serialize(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.0.serialize().to_vec())
+    }
+
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, CryptoError> {
+        ClientRegistration::<OtterOpaqueSuite>::deserialize(bytes)
+            .map(Self)
+            .map_err(|_| CryptoError::InvalidInput)
+    }
+
     pub fn finish(
         self,
         sync_auth_root: &DerivedKey,
@@ -182,7 +205,7 @@ impl ClientRegState {
     ) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), CryptoError> {
         let resp = RegistrationResponse::deserialize(response_bytes)
             .map_err(|_| CryptoError::InvalidInput)?;
-        let mut rng = RingRng::new();
+        let mut rng = RingRng::try_new()?;
         let res = sync_auth_root.expose_read(|auth_bytes| {
             self.0
                 .finish(
@@ -227,7 +250,7 @@ impl fmt::Debug for OpaqueLoginOutput {
 pub fn opaque_client_login_start(
     sync_auth_root: &DerivedKey,
 ) -> Result<(ClientLoginState, Vec<u8>), CryptoError> {
-    let mut rng = RingRng::new();
+    let mut rng = RingRng::try_new()?;
     let res = sync_auth_root.expose_read(|auth_bytes| {
         ClientLogin::<OtterOpaqueSuite>::start(&mut rng, auth_bytes)
             .map_err(|_| CryptoError::OperationFailed)
@@ -237,6 +260,16 @@ pub fn opaque_client_login_start(
 }
 
 impl ClientLoginState {
+    pub fn serialize(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.0.serialize().to_vec())
+    }
+
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, CryptoError> {
+        ClientLogin::<OtterOpaqueSuite>::deserialize(bytes)
+            .map(Self)
+            .map_err(|_| CryptoError::InvalidInput)
+    }
+
     pub fn finish(
         self,
         sync_auth_root: &DerivedKey,
@@ -244,7 +277,7 @@ impl ClientLoginState {
     ) -> Result<OpaqueLoginOutput, CryptoError> {
         let resp = CredentialResponse::deserialize(response_bytes)
             .map_err(|_| CryptoError::InvalidInput)?;
-        let mut rng = RingRng::new();
+        let mut rng = RingRng::try_new()?;
         let res = sync_auth_root.expose_read(|auth_bytes| {
             self.0
                 .finish(

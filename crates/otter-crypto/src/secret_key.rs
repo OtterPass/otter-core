@@ -1,28 +1,22 @@
-//! `OT1` 128-bit Secret Key codec using Crockford Base32 and a GF(32) Damm check symbol.
-
 use std::{fmt, ops::Deref};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{
-    error::CryptoError,
-    memory::{lock_bytes, unlock_bytes},
-};
+use crate::{error::CryptoError, guarded::GuardedSecret};
 
 pub const SECRET_KEY_LEN: usize = 16;
 pub(crate) const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const PAYLOAD_CHARS: usize = 26; // 26 * 5 = 130 bits (128 key bits + 2 zero pad bits)
-const TOTAL_BODY_CHARS: usize = PAYLOAD_CHARS + 1; // + 1 GF(32) Damm check symbol
-const OT1_FORMATTED_LEN: usize = 35; // "OT1-" + 27 body chars + 4 hyphens
+const PAYLOAD_CHARS: usize = 26;
+const TOTAL_BODY_CHARS: usize = PAYLOAD_CHARS + 1;
+const OT1_FORMATTED_LEN: usize = 35;
 
-/// Stack-allocated, auto-zeroizing `OT1` string buffer (`0` heap allocations).
 pub struct Ot1StackBuf([u8; OT1_FORMATTED_LEN]);
 
 impl Ot1StackBuf {
     pub fn as_str(&self) -> &str {
-        // SAFETY: Always constructed strictly from ASCII Crockford + `-` + `OT1` prefix.
+        // SAFETY: Buffer contains strictly ASCII Crockford characters, hyphens, and `OT1` prefix.
         unsafe { std::str::from_utf8_unchecked(&self.0) }
     }
 }
@@ -53,8 +47,7 @@ impl Drop for Ot1StackBuf {
     }
 }
 
-/// 128-bit client Secret Key protecting remote sync and external backups alongside Master Password.
-pub struct SecretKey([u8; SECRET_KEY_LEN]);
+pub struct SecretKey(GuardedSecret<SECRET_KEY_LEN>);
 
 impl fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -63,31 +56,31 @@ impl fmt::Debug for SecretKey {
 }
 
 impl SecretKey {
-    /// Generates a fresh 128-bit Secret Key from the OS CSPRNG.
     pub fn generate() -> Result<Self, CryptoError> {
-        let rng = SystemRandom::new();
         let mut bytes = [0u8; SECRET_KEY_LEN];
-        rng.fill(&mut bytes)
+        SystemRandom::new()
+            .fill(&mut bytes)
             .map_err(|_| CryptoError::OperationFailed)?;
-        Ok(Self::from_bytes(bytes))
+        Self::from_bytes(bytes)
     }
 
-    pub fn from_bytes(bytes: [u8; SECRET_KEY_LEN]) -> Self {
-        let key = Self(bytes);
-        lock_bytes(&key.0);
-        key
+    pub fn from_bytes(mut bytes: [u8; SECRET_KEY_LEN]) -> Result<Self, CryptoError> {
+        Ok(Self(GuardedSecret::new(&mut bytes)?))
     }
 
-    pub fn as_bytes(&self) -> &[u8; SECRET_KEY_LEN] {
-        &self.0
+    pub fn expose_read<R>(
+        &self,
+        f: impl FnOnce(&[u8; SECRET_KEY_LEN]) -> R,
+    ) -> Result<R, CryptoError> {
+        self.0.expose_read(f)
     }
 
-    /// Formats as canonical `OT1-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXX` strictly on stack (`0` heap allocations).
-    pub fn to_ot1_stack(&self) -> Ot1StackBuf {
-        let mut symbols = [0u8; TOTAL_BODY_CHARS];
-        encode_bytes_crockford(&self.0, &mut symbols[..PAYLOAD_CHARS]);
-        let check_val = damm_gf32_check(0x1F, &symbols[..PAYLOAD_CHARS]) as usize;
-        symbols[PAYLOAD_CHARS] = check_val as u8;
+    pub fn to_ot1_stack(&self) -> Result<Ot1StackBuf, CryptoError> {
+        let mut symbols = Zeroizing::new([0u8; TOTAL_BODY_CHARS]);
+        self.expose_read(|raw| {
+            encode_bytes_crockford(raw, &mut symbols[..PAYLOAD_CHARS]);
+        })?;
+        symbols[PAYLOAD_CHARS] = damm_gf32_check(0x1F, &symbols[..PAYLOAD_CHARS]);
 
         let mut buf = [0u8; OT1_FORMATTED_LEN];
         buf[0..4].copy_from_slice(b"OT1-");
@@ -97,19 +90,16 @@ impl SecretKey {
                 buf[cursor] = b'-';
                 cursor += 1;
             }
-            buf[cursor] = CROCKFORD_ALPHABET[sym as usize];
+            buf[cursor] = CROCKFORD_ALPHABET[usize::from(sym & 0x1F)];
             cursor += 1;
         }
-        symbols.zeroize();
-        Ot1StackBuf(buf)
+        Ok(Ot1StackBuf(buf))
     }
 
-    /// Formats as canonical `OT1-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXX`.
-    pub fn to_ot1_string(&self) -> Zeroizing<String> {
-        Zeroizing::new(self.to_ot1_stack().as_str().to_owned())
+    pub fn to_ot1_string(&self) -> Result<Zeroizing<String>, CryptoError> {
+        Ok(Zeroizing::new(self.to_ot1_stack()?.as_str().to_owned()))
     }
 
-    /// Parses and GF(32)-Damm validates an `OT1` Secret Key with zero heap allocations.
     pub fn parse_ot1(input: &str) -> Result<Self, CryptoError> {
         let mut clean = Zeroizing::new([0u8; 30]);
         let mut clean_len = 0usize;
@@ -139,26 +129,12 @@ impl SecretKey {
             return Err(CryptoError::InvalidChecksum);
         }
 
-        let mut key_bytes = Zeroizing::new([0u8; SECRET_KEY_LEN]);
-        decode_bytes_crockford(&decoded[..PAYLOAD_CHARS], &mut *key_bytes)?;
-        Ok(Self::from_bytes(*key_bytes))
+        let mut key_bytes = [0u8; SECRET_KEY_LEN];
+        decode_bytes_crockford(&decoded[..PAYLOAD_CHARS], &mut key_bytes)?;
+        Self::from_bytes(key_bytes)
     }
 }
 
-impl Zeroize for SecretKey {
-    fn zeroize(&mut self) {
-        self.0.zeroize();
-    }
-}
-
-impl Drop for SecretKey {
-    fn drop(&mut self) {
-        self.zeroize();
-        unlock_bytes(&self.0);
-    }
-}
-
-/// Encodes `src` MSB-first into 5-bit Crockford symbol indices (`0..32`), padding trailing bits with zeros.
 pub(crate) fn encode_bytes_crockford(src: &[u8], dst_symbols: &mut [u8]) {
     let mut bit_buf: u16 = 0;
     let mut bit_count: u8 = 0;
@@ -178,7 +154,6 @@ pub(crate) fn encode_bytes_crockford(src: &[u8], dst_symbols: &mut [u8]) {
     }
 }
 
-/// Decodes 5-bit symbol indices back into `dst`, rejecting non-zero trailing pad bits.
 pub(crate) fn decode_bytes_crockford(
     src_symbols: &[u8],
     dst: &mut [u8],
@@ -203,8 +178,7 @@ pub(crate) fn decode_bytes_crockford(
     Ok(())
 }
 
-/// Totally anti-symmetric GF(32) Damm quasigroup over `x^5 + x^2 + 1` (`0x25`).
-/// Detects 100% of single substitutions, adjacent transpositions, jump transpositions, and twin errors.
+// Totally anti-symmetric GF(32) Damm quasigroup over x^5 + x^2 + 1 (0x25).
 #[inline]
 pub(crate) fn damm_gf32_check(seed: u8, payload_symbols: &[u8]) -> u8 {
     let mut state = seed & 0x1F;
@@ -221,7 +195,6 @@ fn gf32_mul_2(v: u8) -> u8 {
     (shifted ^ mask) & 0x1F
 }
 
-/// Constant-time branchless Crockford Base32 character decode (`0-9, A-Z` excluding `U`; `O->0, I/L->1`).
 #[inline]
 pub(crate) fn decode_crockford(b: u8) -> Option<u8> {
     let mut val = 0u8;
@@ -252,24 +225,22 @@ mod tests {
             0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
             0xEE, 0xFF,
         ];
-        let sk = SecretKey::from_bytes(raw);
-        let formatted = sk.to_ot1_string();
+        let sk = SecretKey::from_bytes(raw).unwrap();
+        let formatted = sk.to_ot1_string().unwrap();
         assert!(formatted.starts_with("OT1-"));
         assert_eq!(formatted.len(), 35);
 
-        let parsed = SecretKey::parse_ot1(&formatted).expect("valid OT1 must parse");
-        assert_eq!(parsed.as_bytes(), &raw);
+        let parsed = SecretKey::parse_ot1(&formatted).unwrap();
+        parsed.expose_read(|b| assert_eq!(b, &raw)).unwrap();
 
         let messy_body = formatted[4..]
             .to_ascii_lowercase()
             .replace('-', " ")
             .replace('0', "o")
             .replace('1', "l");
-        let parsed_messy =
-            SecretKey::parse_ot1(&format!("ot1 {messy_body}")).expect("normalized OT1 must parse");
-        assert_eq!(parsed_messy.as_bytes(), &raw);
+        let parsed_messy = SecretKey::parse_ot1(&format!("ot1 {messy_body}")).unwrap();
+        parsed_messy.expose_read(|b| assert_eq!(b, &raw)).unwrap();
 
-        // Single-char typo
         let mut chars: Vec<char> = formatted.chars().collect();
         chars[6] = if chars[6] == 'A' { 'B' } else { 'A' };
         let mutated: String = chars.iter().collect();
@@ -278,7 +249,6 @@ mod tests {
             Some(CryptoError::InvalidChecksum)
         );
 
-        // Adjacent transposition
         let mut swapped: Vec<char> = formatted.chars().collect();
         if swapped[4] != swapped[5] {
             swapped.swap(4, 5);

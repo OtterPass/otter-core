@@ -4,13 +4,14 @@ use otter_crypto::{
     compute_audit_chain_mac, compute_session_verifier, ct_eq, derive_master_keys_2skd,
     derive_portable_argon2id, derive_vault_subkeys, generate_passkey_pkcs8, harden_process_memory,
     hmac_sha256, merkle_leaf_hash, opaque_client_login_start, opaque_client_register_start,
-    open_aes256_gcm, open_aes256_gcm_in_place, open_kc_aes256_gcm, open_keyslot_frame, open_stream,
-    passkey_public_key, reconstruct_secret_key, respond_hybrid_pairing, seal_aes256_gcm_in_place,
-    seal_aes256_gcm_with_nonce, seal_kc_aes256_gcm, seal_keyslot_frame, seal_stream,
-    sign_passkey_assertion, split_secret_key, split_with_coeffs, verify_inclusion,
-    verify_session_password, CryptoError, DerivedKey, GuardedSecret, HybridPairingInitiator,
-    KdfConfig, KeyslotKind, MerkleTree, OpaqueServerKeypair, PasskeyAlgorithm, SealedBox,
-    SecretKey, ShamirShare, KEYSLOT_FRAME_LEN, STREAM_CHUNK_SIZE,
+    open_aes256_gcm, open_aes256_gcm_in_place, open_kc_aes256_gcm, open_keyslot_frame,
+    open_keyslot_to_derived_key, open_stream, passkey_public_key, reconstruct_secret_key,
+    respond_hybrid_pairing, seal_aes256_gcm_in_place, seal_aes256_gcm_with_nonce,
+    seal_kc_aes256_gcm, seal_keyslot_frame, seal_stream, sign_passkey_assertion, split_secret_key,
+    split_with_coeffs, verify_inclusion, verify_session_password, ClientLoginState, ClientRegState,
+    CryptoError, DerivedKey, GuardedSecret, HybridPairingInitiator, KdfConfig, KeyslotKind,
+    MerkleTree, OpaqueServerKeypair, PasskeyAlgorithm, SealedBox, SecretKey, ServerLoginState,
+    ShamirShare, KEYSLOT_FRAME_LEN, STREAM_CHUNK_SIZE,
 };
 use proptest::prelude::*;
 use ring::signature::{self, UnparsedPublicKey};
@@ -104,14 +105,14 @@ fn ot1_damm_vectors_match_frozen_json() {
             .unwrap()
             .try_into()
             .unwrap();
-        let sk = SecretKey::from_bytes(bytes);
+        let sk = SecretKey::from_bytes(bytes).unwrap();
         let dbg_sk = format!("{sk:?}");
         assert!(dbg_sk.contains("REDACTED"));
-        assert_eq!(sk.to_ot1_stack().as_str(), &case.ot1);
-        assert_eq!(&*sk.to_ot1_string(), &case.ot1);
+        assert_eq!(sk.to_ot1_stack().unwrap().as_str(), &case.ot1);
+        assert_eq!(&*sk.to_ot1_string().unwrap(), &case.ot1);
 
         let parsed = SecretKey::parse_ot1(&case.ot1).unwrap();
-        assert_eq!(parsed.as_bytes(), &bytes);
+        parsed.expose_read(|raw| assert_eq!(raw, &bytes)).unwrap();
     }
 
     assert_eq!(
@@ -131,10 +132,13 @@ fn shamir_gf256_vectors_match_frozen_json() {
 
     for (actual, expected) in derived_shares.iter().zip(vecs.shares.iter()) {
         assert_eq!(actual.index, expected.index);
-        assert_eq!(hex::encode(actual.value), expected.value_hex);
+        let actual_hex = actual.expose_value(|v| hex::encode(v)).unwrap();
+        assert_eq!(actual_hex, expected.value_hex);
         assert_eq!(&*actual.to_ot1s_string().unwrap(), &expected.ot1s);
         let parsed = ShamirShare::parse_ot1s(&expected.ot1s).unwrap();
-        assert_eq!(parsed.value, actual.value);
+        parsed
+            .expose_value(|pv| actual.expose_value(|av| assert!(ct_eq(pv, av))).unwrap())
+            .unwrap();
     }
 
     let subset = vec![
@@ -143,7 +147,9 @@ fn shamir_gf256_vectors_match_frozen_json() {
         ShamirShare::parse_ot1s(&vecs.shares[4].ot1s).unwrap(),
     ];
     let recovered = reconstruct_secret_key(&subset).unwrap();
-    assert!(ct_eq(recovered.as_bytes(), sk.as_bytes()));
+    recovered
+        .expose_read(|rec| sk.expose_read(|orig| assert!(ct_eq(rec, orig))).unwrap())
+        .unwrap();
     assert_eq!(
         reconstruct_secret_key(&subset[..2]).err(),
         Some(CryptoError::InvalidInput)
@@ -329,11 +335,36 @@ fn keyslot_envelope_cmt4_kc_aead_and_stream_encryption_work() {
         .unwrap();
         assert_eq!(decrypted, data);
 
-        // Truncating trailing bytes or removing final chunk must fail authentication
         if encrypted.len() > 20 {
             let truncated = &encrypted[..encrypted.len() - 10];
             let mut out = Vec::new();
             assert!(open_stream(&muk, Cursor::new(truncated), &mut out, b"otter:backup").is_err());
+
+            let mut tampered_header = encrypted.clone();
+            tampered_header[20] ^= 0x01;
+            let mut out = Vec::new();
+            assert_eq!(
+                open_stream(
+                    &muk,
+                    Cursor::new(&tampered_header),
+                    &mut out,
+                    b"otter:backup"
+                )
+                .err(),
+                Some(CryptoError::OperationFailed)
+            );
+
+            let mut out = Vec::new();
+            assert_eq!(
+                open_stream(
+                    &other_key,
+                    Cursor::new(&encrypted),
+                    &mut out,
+                    b"otter:backup"
+                )
+                .err(),
+                Some(CryptoError::OperationFailed)
+            );
         }
     }
 
@@ -386,6 +417,14 @@ fn keyslot_envelope_cmt4_kc_aead_and_stream_encryption_work() {
     assert_eq!(kind, KeyslotKind::DuressDecoy);
     assert_eq!(flags, 1);
     assert_eq!(&*unwrapped, &[0x22; 160]);
+
+    let (p_kind, p_flags, unwrapped_dek) =
+        open_keyslot_to_derived_key(&muk, &primary, b"slot:1").unwrap();
+    assert_eq!(p_kind, KeyslotKind::Primary2Skd);
+    assert_eq!(p_flags, 0);
+    unwrapped_dek
+        .expose_read(|b| assert_eq!(b, &[0x11; 32]))
+        .unwrap();
 }
 
 #[test]
@@ -433,7 +472,7 @@ fn guarded_secret_protects_wipes_input_and_exposes_scoped_reads() {
 
 #[test]
 fn opaque_rfc9807_registration_and_login_handshake_succeed() {
-    let server = OpaqueServerKeypair::generate();
+    let server = OpaqueServerKeypair::generate().unwrap();
     let server_bytes = server.serialize();
     let server = OpaqueServerKeypair::deserialize(&server_bytes).unwrap();
 
@@ -441,14 +480,17 @@ fn opaque_rfc9807_registration_and_login_handshake_succeed() {
     let account = b"user-vault-01945";
 
     let (reg_state, reg_req) = opaque_client_register_start(&auth_root).unwrap();
+    let reg_state = ClientRegState::deserialize(&reg_state.serialize()).unwrap();
     let reg_resp = server.start_registration(&reg_req, account).unwrap();
     let (reg_upload, export_reg) = reg_state.finish(&auth_root, &reg_resp).unwrap();
     let stored_pw_file = OpaqueServerKeypair::finish_registration(&reg_upload).unwrap();
 
     let (login_state, cred_req) = opaque_client_login_start(&auth_root).unwrap();
+    let login_state = ClientLoginState::deserialize(&login_state.serialize()).unwrap();
     let (srv_login_state, cred_resp) = server
         .start_login(Some(&stored_pw_file), &cred_req, account)
         .unwrap();
+    let srv_login_state = ServerLoginState::deserialize(&srv_login_state.serialize()).unwrap();
     let login_out = login_state.finish(&auth_root, &cred_resp).unwrap();
     let server_session_key = srv_login_state.finish(&login_out.finalization).unwrap();
 
@@ -501,6 +543,48 @@ fn passkey_and_pq_hybrid_mlkem768_x25519_pairing_succeed() {
     phone_key
         .expose_read(|a| desktop_key.expose_read(|b| assert!(ct_eq(a, b))).unwrap())
         .unwrap();
+
+    let phone2 = HybridPairingInitiator::generate().unwrap();
+    let mut forged_pub = phone2.public_bundle();
+    forged_pub.x25519_public[0] ^= 0x01;
+    let (ct_bundle_2, dk_2, _) = respond_hybrid_pairing(&forged_pub, session_nonce).unwrap();
+    let (pk_2, _) = phone2.complete(&ct_bundle_2, session_nonce).unwrap();
+    pk_2.expose_read(|a| dk_2.expose_read(|b| assert!(!ct_eq(a, b))).unwrap())
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn guarded_secret_wipeonfork_zeroes_child_page() {
+    let mut raw = [0xA7; 32];
+    let guarded = GuardedSecret::new(&mut raw).unwrap();
+
+    // SAFETY: Single-threaded section during fork checks MADV_WIPEONFORK; child exits with async-signal-safe _exit.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed");
+
+    if pid == 0 {
+        let mut all_zero = false;
+        let ok = guarded
+            .expose_read(|bytes| {
+                all_zero = bytes.iter().all(|&b| b == 0);
+            })
+            .is_ok();
+        let code = if ok && all_zero { 0 } else { 1 };
+        // SAFETY: Immediate child termination without unwinding or touching stdio buffers.
+        unsafe { libc::_exit(code) };
+    }
+
+    let mut status: libc::c_int = 0;
+    // SAFETY: Waiting on known direct child PID.
+    let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+    assert_eq!(waited, pid);
+    assert!(libc::WIFEXITED(status));
+    assert_eq!(libc::WEXITSTATUS(status), 0);
+
+    guarded
+        .expose_read(|bytes| assert_eq!(bytes, &[0xA7; 32]))
+        .unwrap();
 }
 
 proptest! {
@@ -511,10 +595,11 @@ proptest! {
         replacement in 0usize..32,
         swap_pos in 0usize..26,
     ) {
-        let sk = SecretKey::from_bytes(raw);
-        let stack_buf = sk.to_ot1_stack();
+        let sk = SecretKey::from_bytes(raw).unwrap();
+        let stack_buf = sk.to_ot1_stack().unwrap();
         let parsed = SecretKey::parse_ot1(stack_buf.as_str()).unwrap();
-        prop_assert_eq!(parsed.as_bytes(), &raw);
+        let matches = parsed.expose_read(|b| ct_eq(b, &raw)).unwrap();
+        prop_assert!(matches);
 
         let body: Vec<u8> = stack_buf.as_bytes()[4..].iter().copied().filter(|&b| b != b'-').collect();
         let alphabet = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -542,7 +627,7 @@ proptest! {
         extra in 0u8..=3,
     ) {
         let n = threshold + extra;
-        let sk = SecretKey::from_bytes(raw);
+        let sk = SecretKey::from_bytes(raw).unwrap();
         let shares = split_secret_key(&sk, threshold, n).unwrap();
 
         let subset: Vec<ShamirShare> = shares
@@ -551,7 +636,8 @@ proptest! {
             .take(usize::from(threshold))
             .collect();
         let recovered = reconstruct_secret_key(&subset).unwrap();
-        prop_assert_eq!(recovered.as_bytes(), &raw);
+        let matches = recovered.expose_read(|b| ct_eq(b, &raw)).unwrap();
+        prop_assert!(matches);
     }
 
     #[test]

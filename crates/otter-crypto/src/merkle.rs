@@ -67,14 +67,15 @@ impl MerkleTree {
             let mut levels = Vec::new();
             levels.push(leaves.to_vec());
 
-            while levels.last().is_some_and(|lvl| lvl.len() > 1) {
-                let current = levels.last().expect("non-empty levels");
+            while let Some(current) = levels.last() {
+                if current.len() <= 1 {
+                    break;
+                }
                 let mut next = Vec::with_capacity(current.len().div_ceil(2));
                 for pair in current.chunks(2) {
                     if pair.len() == 2 {
                         next.push(hash_pair(key, &pair[0], &pair[1]));
                     } else {
-                        // RFC 6962 odd-node promotion: never duplicate odd leaves.
                         next.push(pair[0]);
                     }
                 }

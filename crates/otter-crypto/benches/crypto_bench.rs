@@ -10,8 +10,8 @@ use otter_crypto::{
 };
 
 fn bench_otter_crypto(c: &mut Criterion) {
-    let sk = SecretKey::from_bytes([0x42; 16]);
-    let ot1 = sk.to_ot1_stack();
+    let sk = SecretKey::from_bytes([0x42; 16]).unwrap();
+    let ot1 = sk.to_ot1_stack().unwrap();
     let salt = [0x11; 16];
     let key = DerivedKey::from_bytes([0x7E; 32]).unwrap();
     let aad = b"otter:item:vault-1:item-1:1";
@@ -70,7 +70,7 @@ fn bench_otter_crypto(c: &mut Criterion) {
         b.iter(|| verify_inclusion(black_box(&key), &root, &leaves[512], &proof).unwrap());
     });
 
-    let srv = OpaqueServerKeypair::generate();
+    let srv = OpaqueServerKeypair::generate().unwrap();
     let auth_root = DerivedKey::from_bytes([0x3C; 32]).unwrap();
     let (reg_st, reg_req) = opaque_client_register_start(&auth_root).unwrap();
     let reg_resp = srv.start_registration(&reg_req, b"u1").unwrap();

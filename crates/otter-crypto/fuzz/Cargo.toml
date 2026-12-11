@@ -1,0 +1,35 @@
+[package]
+name = "otter-crypto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+otter-crypto = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "fuzz_ot1"
+path = "fuzz_targets/fuzz_ot1.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_ot1s"
+path = "fuzz_targets/fuzz_ot1s.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_kc_aead"
+path = "fuzz_targets/fuzz_kc_aead.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_stream"
+path = "fuzz_targets/fuzz_stream.rs"
+doc = false

@@ -1,5 +1,3 @@
-//! Constant-time Shamir's Secret Sharing (`M-of-N`) over AES field `GF(256)` (`0x11B`).
-
 use std::fmt;
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -8,7 +6,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     error::CryptoError,
-    memory::{lock_bytes, unlock_bytes},
+    guarded::GuardedSecret,
     secret_key::{
         damm_gf32_check, decode_bytes_crockford, decode_crockford, encode_bytes_crockford,
         SecretKey, CROCKFORD_ALPHABET, SECRET_KEY_LEN,
@@ -18,15 +16,15 @@ use crate::{
 pub const MIN_SHARE_THRESHOLD: u8 = 2;
 pub const MAX_SHARE_COUNT: u8 = 16;
 
-const SHARE_WIRE_LEN: usize = 1 + SECRET_KEY_LEN; // 1 meta byte (threshold, index) + 16-byte y
-const SHARE_PAYLOAD_CHARS: usize = 28; // 28 * 5 = 140 bits (136 wire bits + 4 pad bits)
-const SHARE_TOTAL_BODY_CHARS: usize = SHARE_PAYLOAD_CHARS + 1; // + 1 GF(32) Damm check symbol
+const SHARE_WIRE_LEN: usize = 1 + SECRET_KEY_LEN;
+const SHARE_PAYLOAD_CHARS: usize = 28;
+const SHARE_TOTAL_BODY_CHARS: usize = SHARE_PAYLOAD_CHARS + 1;
 const DAMM_SHARE_SEED: u8 = 0x15;
 
 pub struct ShamirShare {
     pub threshold: u8,
-    pub index: u8, // 1..=16
-    pub value: [u8; SECRET_KEY_LEN],
+    pub index: u8,
+    value: GuardedSecret<SECRET_KEY_LEN>,
 }
 
 impl fmt::Debug for ShamirShare {
@@ -34,15 +32,40 @@ impl fmt::Debug for ShamirShare {
         f.debug_struct("ShamirShare")
             .field("threshold", &self.threshold)
             .field("index", &self.index)
-            .field("value", &"[REDACTED]")
+            .field("value", &self.value)
             .finish()
     }
 }
 
 impl ShamirShare {
+    pub fn from_raw(
+        threshold: u8,
+        index: u8,
+        mut value: [u8; SECRET_KEY_LEN],
+    ) -> Result<Self, CryptoError> {
+        if !(MIN_SHARE_THRESHOLD..=MAX_SHARE_COUNT).contains(&threshold)
+            || index == 0
+            || index > MAX_SHARE_COUNT
+        {
+            value.zeroize();
+            return Err(CryptoError::InvalidInput);
+        }
+        Ok(Self {
+            threshold,
+            index,
+            value: GuardedSecret::new(&mut value)?,
+        })
+    }
+
+    pub fn expose_value<R>(
+        &self,
+        f: impl FnOnce(&[u8; SECRET_KEY_LEN]) -> R,
+    ) -> Result<R, CryptoError> {
+        self.value.expose_read(f)
+    }
+
     pub fn to_ot1s_string(&self) -> Result<Zeroizing<String>, CryptoError> {
-        if self.threshold < MIN_SHARE_THRESHOLD
-            || self.threshold > MAX_SHARE_COUNT
+        if !(MIN_SHARE_THRESHOLD..=MAX_SHARE_COUNT).contains(&self.threshold)
             || self.index == 0
             || self.index > MAX_SHARE_COUNT
         {
@@ -52,9 +75,9 @@ impl ShamirShare {
         let meta = ((self.threshold - 1) << 4) | (self.index - 1);
         let mut wire = Zeroizing::new([0u8; SHARE_WIRE_LEN]);
         wire[0] = meta;
-        wire[1..].copy_from_slice(&self.value);
+        self.value.expose_read(|v| wire[1..].copy_from_slice(v))?;
 
-        let mut symbols = [0u8; SHARE_TOTAL_BODY_CHARS];
+        let mut symbols = Zeroizing::new([0u8; SHARE_TOTAL_BODY_CHARS]);
         encode_bytes_crockford(&*wire, &mut symbols[..SHARE_PAYLOAD_CHARS]);
         symbols[SHARE_PAYLOAD_CHARS] =
             damm_gf32_check(DAMM_SHARE_SEED, &symbols[..SHARE_PAYLOAD_CHARS]);
@@ -65,33 +88,31 @@ impl ShamirShare {
             if i == 6 || i == 12 || i == 18 || i == 24 {
                 out.push('-');
             }
-            out.push(char::from(CROCKFORD_ALPHABET[sym as usize]));
+            out.push(char::from(CROCKFORD_ALPHABET[usize::from(sym & 0x1F)]));
         }
-        symbols.zeroize();
         Ok(Zeroizing::new(out))
     }
 
     pub fn parse_ot1s(input: &str) -> Result<Self, CryptoError> {
-        let mut clean = Zeroizing::new(String::with_capacity(input.len()));
-        for ch in input.chars() {
-            if ch == '-' || ch.is_whitespace() {
+        let mut clean = Zeroizing::new([0u8; 34]);
+        let mut clean_len = 0usize;
+        for b in input.bytes() {
+            if b == b'-' || b.is_ascii_whitespace() {
                 continue;
             }
-            if !ch.is_ascii() {
+            if !b.is_ascii() || clean_len >= clean.len() {
                 return Err(CryptoError::InvalidSecretKey);
             }
-            clean.push(ch.to_ascii_uppercase());
+            clean[clean_len] = b.to_ascii_uppercase();
+            clean_len += 1;
         }
 
-        let body = clean
-            .strip_prefix("OT1S")
-            .ok_or(CryptoError::InvalidSecretKey)?;
-        if body.len() != SHARE_TOTAL_BODY_CHARS {
+        if clean_len != 4 + SHARE_TOTAL_BODY_CHARS || &clean[0..4] != b"OT1S" {
             return Err(CryptoError::InvalidSecretKey);
         }
 
         let mut decoded = Zeroizing::new([0u8; SHARE_TOTAL_BODY_CHARS]);
-        for (i, b) in body.bytes().enumerate() {
+        for (i, &b) in clean[4..4 + SHARE_TOTAL_BODY_CHARS].iter().enumerate() {
             decoded[i] = decode_crockford(b).ok_or(CryptoError::InvalidSecretKey)?;
         }
 
@@ -112,29 +133,10 @@ impl ShamirShare {
 
         let mut value = [0u8; SECRET_KEY_LEN];
         value.copy_from_slice(&wire[1..]);
-        lock_bytes(&value);
-        Ok(Self {
-            threshold,
-            index,
-            value,
-        })
+        Self::from_raw(threshold, index, value)
     }
 }
 
-impl Zeroize for ShamirShare {
-    fn zeroize(&mut self) {
-        self.value.zeroize();
-    }
-}
-
-impl Drop for ShamirShare {
-    fn drop(&mut self) {
-        self.zeroize();
-        unlock_bytes(&self.value);
-    }
-}
-
-/// Splits `secret_key` into `share_count` shares where any `threshold` shares reconstruct it.
 pub fn split_secret_key(
     secret_key: &SecretKey,
     threshold: u8,
@@ -144,15 +146,14 @@ pub fn split_secret_key(
         return Err(CryptoError::InvalidInput);
     }
 
-    let rng = SystemRandom::new();
     let mut coeffs = Zeroizing::new(vec![0u8; usize::from(threshold - 1) * SECRET_KEY_LEN]);
-    rng.fill(&mut coeffs)
+    SystemRandom::new()
+        .fill(&mut coeffs)
         .map_err(|_| CryptoError::OperationFailed)?;
 
     split_with_coeffs(secret_key, threshold, share_count, &coeffs)
 }
 
-/// Deterministic coefficient helper exposed for frozen vector testing and proptests.
 pub fn split_with_coeffs(
     secret_key: &SecretKey,
     threshold: u8,
@@ -167,33 +168,25 @@ pub fn split_with_coeffs(
         return Err(CryptoError::InvalidInput);
     }
 
-    let secret = secret_key.as_bytes();
     let degree = usize::from(threshold - 1);
-    let mut shares = Vec::with_capacity(usize::from(share_count));
-
-    for share_idx in 1..=share_count {
-        let mut y = [0u8; SECRET_KEY_LEN];
-        for (byte_pos, y_out) in y.iter_mut().enumerate() {
-            // Horner evaluation: a_0 + a_1*x + ... + a_{m-1}*x^{m-1}
-            let mut acc = 0u8;
-            for coeff_pos in (0..degree).rev() {
-                let c = coeffs[coeff_pos * SECRET_KEY_LEN + byte_pos];
-                acc = gf256_mul(acc, share_idx) ^ c;
+    secret_key.expose_read(|secret| {
+        let mut shares = Vec::with_capacity(usize::from(share_count));
+        for share_idx in 1..=share_count {
+            let mut y = [0u8; SECRET_KEY_LEN];
+            for (byte_pos, y_out) in y.iter_mut().enumerate() {
+                let mut acc = 0u8;
+                for coeff_pos in (0..degree).rev() {
+                    let c = coeffs[coeff_pos * SECRET_KEY_LEN + byte_pos];
+                    acc = gf256_mul(acc, share_idx) ^ c;
+                }
+                *y_out = gf256_mul(acc, share_idx) ^ secret[byte_pos];
             }
-            *y_out = gf256_mul(acc, share_idx) ^ secret[byte_pos];
+            shares.push(ShamirShare::from_raw(threshold, share_idx, y)?);
         }
-        lock_bytes(&y);
-        shares.push(ShamirShare {
-            threshold,
-            index: share_idx,
-            value: y,
-        });
-    }
-
-    Ok(shares)
+        Ok(shares)
+    })?
 }
 
-/// Reconstructs the `128-bit` `SecretKey` from `>= threshold` distinct shares via Lagrange interpolation at `x = 0`.
 pub fn reconstruct_secret_key(shares: &[ShamirShare]) -> Result<SecretKey, CryptoError> {
     if shares.is_empty() {
         return Err(CryptoError::InvalidInput);
@@ -227,20 +220,21 @@ pub fn reconstruct_secret_key(shares: &[ShamirShare]) -> Result<SecretKey, Crypt
                 continue;
             }
             let xj = sj.index;
-            // At x = 0: (0 - x_j) / (x_i - x_j) = x_j / (x_i ^ x_j) in GF(2^8)
+            // Lagrange coefficient at x = 0 in GF(2^8): x_j / (x_i ^ x_j)
             num = gf256_mul(num, xj);
             den = gf256_mul(den, xi ^ xj);
         }
         let lagrange_i = gf256_mul(num, gf256_inv(den));
-        for (byte_pos, out_b) in out.iter_mut().enumerate() {
-            *out_b ^= gf256_mul(si.value[byte_pos], lagrange_i);
-        }
+        si.value.expose_read(|val| {
+            for (byte_pos, out_b) in out.iter_mut().enumerate() {
+                *out_b ^= gf256_mul(val[byte_pos], lagrange_i);
+            }
+        })?;
     }
 
-    Ok(SecretKey::from_bytes(*out))
+    SecretKey::from_bytes(*out)
 }
 
-/// Constant-time multiplication in `GF(256)` modulo `0x11B` (`x^8 + x^4 + x^3 + x + 1`).
 #[inline]
 fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
     let mut acc = 0u8;
@@ -254,7 +248,7 @@ fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
     acc
 }
 
-/// Constant-time multiplicative inverse via Fermat's Little Theorem (`a^254` in `GF(256)`).
+// Multiplicative inverse via Fermat's Little Theorem (a^254 in GF(256)) without lookup-table side channels.
 #[inline]
 fn gf256_inv(a: u8) -> u8 {
     let a2 = gf256_mul(a, a);

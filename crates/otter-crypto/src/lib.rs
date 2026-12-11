@@ -1,4 +1,8 @@
-//! Cryptography kernel for Otter (`ring` + `ML-KEM-768` + `OPAQUE` + `BLAKE3` + `GuardedSecret` + `STREAM`).
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+#![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_debug_implementations)]
 
 pub mod aead;
@@ -29,7 +33,8 @@ pub use kdf::{
     ARGON2_BACKUP_PARALLELISM, DEFAULT_PBKDF2_ITERATIONS, KEY_LEN, MIN_PBKDF2_ITERATIONS, SALT_LEN,
 };
 pub use keyslot::{
-    compute_audit_chain_mac, open_keyslot_frame, seal_keyslot_frame, KeyslotKind, KEYSLOT_FRAME_LEN,
+    compute_audit_chain_mac, open_keyslot_frame, open_keyslot_to_derived_key, seal_keyslot_frame,
+    KeyslotKind, KEYSLOT_FRAME_LEN,
 };
 pub use memory::{ct_eq, harden_process_memory};
 pub use merkle::{
