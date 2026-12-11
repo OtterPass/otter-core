@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, ops::Deref};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
@@ -19,7 +19,43 @@ pub const MAX_SHARE_COUNT: u8 = 16;
 const SHARE_WIRE_LEN: usize = 1 + SECRET_KEY_LEN;
 const SHARE_PAYLOAD_CHARS: usize = 28;
 const SHARE_TOTAL_BODY_CHARS: usize = SHARE_PAYLOAD_CHARS + 1;
+const OT1S_FORMATTED_LEN: usize = 38;
 const DAMM_SHARE_SEED: u8 = 0x15;
+
+pub struct Ot1sStackBuf([u8; OT1S_FORMATTED_LEN]);
+
+impl Ot1sStackBuf {
+    pub fn as_str(&self) -> &str {
+        // SAFETY: Buffer contains strictly ASCII Crockford characters, hyphens, and `OT1S` prefix.
+        unsafe { std::str::from_utf8_unchecked(&self.0) }
+    }
+}
+
+impl Deref for Ot1sStackBuf {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl Zeroize for Ot1sStackBuf {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl fmt::Debug for Ot1sStackBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Ot1sStackBuf([REDACTED])")
+    }
+}
+
+impl Drop for Ot1sStackBuf {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
 
 pub struct ShamirShare {
     pub threshold: u8,
@@ -64,7 +100,7 @@ impl ShamirShare {
         self.value.expose_read(f)
     }
 
-    pub fn to_ot1s_string(&self) -> Result<Zeroizing<String>, CryptoError> {
+    pub fn to_ot1s_stack(&self) -> Result<Ot1sStackBuf, CryptoError> {
         if !(MIN_SHARE_THRESHOLD..=MAX_SHARE_COUNT).contains(&self.threshold)
             || self.index == 0
             || self.index > MAX_SHARE_COUNT
@@ -82,15 +118,22 @@ impl ShamirShare {
         symbols[SHARE_PAYLOAD_CHARS] =
             damm_gf32_check(DAMM_SHARE_SEED, &symbols[..SHARE_PAYLOAD_CHARS]);
 
-        let mut out = String::with_capacity(40);
-        out.push_str("OT1S-");
+        let mut buf = [0u8; OT1S_FORMATTED_LEN];
+        buf[0..5].copy_from_slice(b"OT1S-");
+        let mut cursor = 5;
         for (i, &sym) in symbols.iter().enumerate() {
             if i == 6 || i == 12 || i == 18 || i == 24 {
-                out.push('-');
+                buf[cursor] = b'-';
+                cursor += 1;
             }
-            out.push(char::from(CROCKFORD_ALPHABET[usize::from(sym & 0x1F)]));
+            buf[cursor] = CROCKFORD_ALPHABET[usize::from(sym & 0x1F)];
+            cursor += 1;
         }
-        Ok(Zeroizing::new(out))
+        Ok(Ot1sStackBuf(buf))
+    }
+
+    pub fn to_ot1s_string(&self) -> Result<Zeroizing<String>, CryptoError> {
+        Ok(Zeroizing::new(self.to_ot1s_stack()?.as_str().to_owned()))
     }
 
     pub fn parse_ot1s(input: &str) -> Result<Self, CryptoError> {
@@ -198,17 +241,18 @@ pub fn reconstruct_secret_key(shares: &[ShamirShare]) -> Result<SecretKey, Crypt
         return Err(CryptoError::InvalidInput);
     }
 
-    let active = &shares[..usize::from(threshold)];
-    for (i, si) in active.iter().enumerate() {
-        if si.threshold != threshold || si.index == 0 || si.index > MAX_SHARE_COUNT {
+    let mut seen_mask: u16 = 0;
+    for s in shares {
+        if s.threshold != threshold || s.index == 0 || s.index > MAX_SHARE_COUNT {
             return Err(CryptoError::InvalidInput);
         }
-        for sj in &active[i + 1..] {
-            if si.index == sj.index {
-                return Err(CryptoError::InvalidInput);
-            }
+        let bit = 1u16 << (s.index - 1);
+        if (seen_mask & bit) != 0 {
+            return Err(CryptoError::InvalidInput);
         }
+        seen_mask |= bit;
     }
+    let active = &shares[..usize::from(threshold)];
 
     let mut out = Zeroizing::new([0u8; SECRET_KEY_LEN]);
     for (i, si) in active.iter().enumerate() {

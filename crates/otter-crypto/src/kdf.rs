@@ -7,12 +7,12 @@ use ring::{
     pbkdf2::{self, PBKDF2_HMAC_SHA256},
 };
 use unicode_normalization::UnicodeNormalization;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::{
     error::CryptoError,
     guarded::GuardedSecret,
-    memory::{ct_eq, lock_bytes, unlock_bytes},
+    memory::{ct_eq, LockedPageBuf},
     secret_key::SecretKey,
 };
 
@@ -24,33 +24,6 @@ pub const KEY_LEN: usize = 32;
 pub const ARGON2_BACKUP_MEMORY_KIB: u32 = 65_536;
 pub const ARGON2_BACKUP_ITERATIONS: u32 = 3;
 pub const ARGON2_BACKUP_PARALLELISM: u32 = 4;
-
-struct LockedBytes(Vec<u8>);
-
-impl LockedBytes {
-    fn new(mut bytes: Vec<u8>) -> Self {
-        let len = bytes.len();
-        if len > 0 {
-            lock_bytes(&bytes);
-        }
-        let _ = &mut bytes;
-        Self(bytes)
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Drop for LockedBytes {
-    fn drop(&mut self) {
-        let len = self.0.len();
-        self.0.zeroize();
-        if len > 0 {
-            unlock_bytes(&self.0);
-        }
-    }
-}
 
 pub struct DerivedKey(GuardedSecret<KEY_LEN>);
 
@@ -135,17 +108,22 @@ pub fn normalize_password(password: &str) -> Result<Zeroizing<Vec<u8>>, CryptoEr
     Ok(Zeroizing::new(normalized.into_bytes()))
 }
 
-fn normalize_password_locked(password: &str) -> Result<LockedBytes, CryptoError> {
+fn normalize_password_locked(password: &str) -> Result<LockedPageBuf, CryptoError> {
     if password.is_empty() {
         return Err(CryptoError::InvalidInput);
     }
-    let mut normalized: String = password.nfkc().collect();
+    if password.is_ascii() {
+        let mut page = LockedPageBuf::new_zeroed(password.len())?;
+        page.as_mut_slice().copy_from_slice(password.as_bytes());
+        return Ok(page);
+    }
+    let normalized = Zeroizing::new(password.nfkc().collect::<String>());
     if normalized.is_empty() {
         return Err(CryptoError::InvalidInput);
     }
-    let bytes = normalized.as_bytes().to_vec();
-    normalized.zeroize();
-    Ok(LockedBytes::new(bytes))
+    let mut page = LockedPageBuf::new_zeroed(normalized.len())?;
+    page.as_mut_slice().copy_from_slice(normalized.as_bytes());
+    Ok(page)
 }
 
 pub fn derive_master_keys_2skd(
@@ -167,42 +145,41 @@ pub fn derive_master_keys_2skd(
     let pw_bytes = normalize_password_locked(password)?;
     let iterations = NonZeroU32::new(config.iterations).ok_or(CryptoError::InvalidInput)?;
 
-    let mut k_pw = Zeroizing::new([0u8; KEY_LEN]);
-    lock_bytes(k_pw.as_ref());
+    let mut scratch = LockedPageBuf::new_zeroed(KEY_LEN * 4)?;
+    let (k_pw, rest) = scratch.as_mut_slice().split_at_mut(KEY_LEN);
+    let (k_sk, rest) = rest.split_at_mut(KEY_LEN);
+    let (combined, master_seed) = rest.split_at_mut(KEY_LEN);
+
     pbkdf2::derive(
         PBKDF2_HMAC_SHA256,
         iterations,
         kdf_salt,
         pw_bytes.as_slice(),
-        k_pw.as_mut(),
+        k_pw,
     );
 
-    let mut sk_salt = Zeroizing::new(Vec::with_capacity(vault_id.len() + keyslot_id.len()));
+    let mut sk_salt = Vec::with_capacity(vault_id.len() + keyslot_id.len());
     sk_salt.extend_from_slice(vault_id);
     sk_salt.extend_from_slice(keyslot_id);
-    let k_sk = secret_key
-        .expose_read(|sk_raw| hkdf_expand_single(&sk_salt, sk_raw, b"otter:secret-key"))??;
+    secret_key.expose_read(|sk_raw| {
+        let prk = hkdf::Salt::new(HKDF_SHA256, &sk_salt).extract(sk_raw);
+        expand_prk_into(&prk, b"otter:secret-key", k_sk)
+    })??;
 
-    let mut combined = Zeroizing::new([0u8; KEY_LEN]);
-    k_sk.expose_read(|sk_bytes| {
-        for i in 0..KEY_LEN {
-            combined[i] = k_pw[i] ^ sk_bytes[i];
-        }
-    })?;
-    unlock_bytes(k_pw.as_ref());
+    for i in 0..KEY_LEN {
+        combined[i] = k_pw[i] ^ k_sk[i];
+    }
 
     let seed_salt = hkdf::Salt::new(HKDF_SHA256, kdf_salt);
-    let seed_prk = seed_salt.extract(combined.as_ref());
-    let master_seed = expand_prk(&seed_prk, b"otter:master-seed")?;
+    let seed_prk = seed_salt.extract(combined);
+    expand_prk_into(&seed_prk, b"otter:master-seed", master_seed)?;
 
-    master_seed.expose_read(|seed_bytes| {
-        let root_prk = hkdf::Prk::new_less_safe(HKDF_SHA256, seed_bytes);
-        Ok(MasterKeys {
-            muk: expand_prk(&root_prk, b"otter:muk")?,
-            sync_auth_root: expand_prk(&root_prk, b"otter:opaque-auth")?,
-            local_db_key: expand_prk(&root_prk, b"otter:sqlcipher-key")?,
-        })
-    })?
+    let root_prk = hkdf::Prk::new_less_safe(HKDF_SHA256, master_seed);
+    Ok(MasterKeys {
+        muk: expand_prk(&root_prk, b"otter:muk")?,
+        sync_auth_root: expand_prk(&root_prk, b"otter:opaque-auth")?,
+        local_db_key: expand_prk(&root_prk, b"otter:sqlcipher-key")?,
+    })
 }
 
 pub fn derive_vault_subkeys(dek: &DerivedKey) -> Result<VaultSubkeys, CryptoError> {
@@ -281,18 +258,16 @@ pub fn hmac_sha256(key: &DerivedKey, data: &[u8]) -> Result<[u8; KEY_LEN], Crypt
     })
 }
 
-fn hkdf_expand_single(salt: &[u8], ikm: &[u8], info: &[u8]) -> Result<DerivedKey, CryptoError> {
-    let prk = hkdf::Salt::new(HKDF_SHA256, salt).extract(ikm);
-    expand_prk(&prk, info)
-}
-
-fn expand_prk(prk: &hkdf::Prk, info: &[u8]) -> Result<DerivedKey, CryptoError> {
+fn expand_prk_into(prk: &hkdf::Prk, info: &[u8], out: &mut [u8]) -> Result<(), CryptoError> {
     let infos = [info];
     let okm = prk
         .expand(&infos, Len32)
         .map_err(|_| CryptoError::OperationFailed)?;
+    okm.fill(out).map_err(|_| CryptoError::OperationFailed)
+}
+
+fn expand_prk(prk: &hkdf::Prk, info: &[u8]) -> Result<DerivedKey, CryptoError> {
     let mut raw = [0u8; KEY_LEN];
-    okm.fill(&mut raw)
-        .map_err(|_| CryptoError::OperationFailed)?;
+    expand_prk_into(prk, info, &mut raw)?;
     DerivedKey::from_bytes(raw)
 }

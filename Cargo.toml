@@ -32,6 +32,9 @@ thiserror = "2.0"
 unicode-normalization = "0.1"
 zeroize = { version = "1.8", features = ["derive"] }
 
+[profile.release]
+overflow-checks = true
+
 [profile.dev.package.ring]
 opt-level = 3
 

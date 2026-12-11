@@ -46,7 +46,12 @@ pub fn seal_aes256_gcm_with_nonce(
     aad: &[u8],
     nonce_bytes: [u8; NONCE_LEN],
 ) -> Result<SealedBox, CryptoError> {
-    let mut buffer = plaintext.to_vec();
+    let cap = plaintext
+        .len()
+        .checked_add(GCM_TAG_LEN)
+        .ok_or(CryptoError::InvalidInput)?;
+    let mut buffer = Vec::with_capacity(cap);
+    buffer.extend_from_slice(plaintext);
     seal_aes256_gcm_in_place_with_nonce(key, &mut buffer, aad, nonce_bytes)?;
     Ok(SealedBox {
         nonce: nonce_bytes,
@@ -54,7 +59,7 @@ pub fn seal_aes256_gcm_with_nonce(
     })
 }
 
-/// Encrypts `in_out` in-place (appending the 16-byte GCM tag), avoiding intermediate allocations.
+/// Encrypts `in_out` in-place (appending the 16-byte GCM tag), wiping old heap capacity if growth is needed.
 pub fn seal_aes256_gcm_in_place(
     key: &DerivedKey,
     in_out: &mut Vec<u8>,
@@ -68,6 +73,21 @@ pub fn seal_aes256_gcm_in_place(
     Ok(nonce_bytes)
 }
 
+fn ensure_tag_capacity_and_wipe_on_grow(in_out: &mut Vec<u8>) -> Result<(), CryptoError> {
+    let needed = in_out
+        .len()
+        .checked_add(GCM_TAG_LEN)
+        .ok_or(CryptoError::InvalidInput)?;
+    if in_out.capacity() < needed {
+        use zeroize::Zeroize;
+        let mut grown = Vec::with_capacity(needed);
+        grown.extend_from_slice(in_out);
+        in_out.zeroize();
+        *in_out = grown;
+    }
+    Ok(())
+}
+
 fn seal_aes256_gcm_in_place_with_nonce(
     key: &DerivedKey,
     in_out: &mut Vec<u8>,
@@ -77,6 +97,7 @@ fn seal_aes256_gcm_in_place_with_nonce(
     if aad.is_empty() {
         return Err(CryptoError::InvalidInput);
     }
+    ensure_tag_capacity_and_wipe_on_grow(in_out)?;
     key.expose_read(|key_bytes| {
         let unbound =
             UnboundKey::new(&AES_256_GCM, key_bytes).map_err(|_| CryptoError::InvalidInput)?;
@@ -129,27 +150,129 @@ pub fn open_aes256_gcm_in_place(
     Ok(())
 }
 
+/// Expanded `AES-256-GCM` session reusing a single key schedule across batched items.
+pub struct Aes256GcmSession<'a> {
+    key: LessSafeKey,
+    _marker: std::marker::PhantomData<&'a DerivedKey>,
+}
+
+impl std::fmt::Debug for Aes256GcmSession<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Aes256GcmSession([REDACTED])")
+    }
+}
+
+impl Aes256GcmSession<'_> {
+    pub fn seal_in_place(
+        &self,
+        in_out: &mut Vec<u8>,
+        aad: &[u8],
+    ) -> Result<[u8; NONCE_LEN], CryptoError> {
+        if aad.is_empty() {
+            return Err(CryptoError::InvalidInput);
+        }
+        ensure_tag_capacity_and_wipe_on_grow(in_out)?;
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        SystemRandom::new()
+            .fill(&mut nonce_bytes)
+            .map_err(|_| CryptoError::OperationFailed)?;
+        self.key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(aad),
+                in_out,
+            )
+            .map_err(|_| CryptoError::OperationFailed)?;
+        Ok(nonce_bytes)
+    }
+
+    pub fn open_in_place(
+        &self,
+        in_out: &mut Vec<u8>,
+        nonce_bytes: [u8; NONCE_LEN],
+        aad: &[u8],
+    ) -> Result<(), CryptoError> {
+        if aad.is_empty() {
+            return Err(CryptoError::InvalidInput);
+        }
+        let pt_len = self
+            .key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(aad),
+                in_out,
+            )
+            .map_err(|_| CryptoError::OperationFailed)?
+            .len();
+        in_out.truncate(pt_len);
+        Ok(())
+    }
+}
+
+/// Executes `f` against one expanded `AES-256-GCM` key inside a single `PROT_READ` window.
+pub fn with_aes256_gcm_session<R>(
+    key: &DerivedKey,
+    f: impl FnOnce(&Aes256GcmSession<'_>) -> Result<R, CryptoError>,
+) -> Result<R, CryptoError> {
+    key.expose_read(|key_bytes| {
+        let unbound =
+            UnboundKey::new(&AES_256_GCM, key_bytes).map_err(|_| CryptoError::InvalidInput)?;
+        let session = Aes256GcmSession {
+            key: LessSafeKey::new(unbound),
+            _marker: std::marker::PhantomData,
+        };
+        f(&session)
+    })?
+}
+
 /// Full CMT-4 key-committing `KC-AES-256-GCM` binding `(key, nonce, aad, gcm_tag)` via keyed `BLAKE3`.
 pub fn seal_kc_aes256_gcm(
     key: &DerivedKey,
     plaintext: &[u8],
     aad: &[u8],
 ) -> Result<CommittedSealedBox, CryptoError> {
-    if aad.is_empty() {
+    let aad_len = u32::try_from(aad.len()).map_err(|_| CryptoError::InvalidInput)?;
+    if aad_len == 0 {
         return Err(CryptoError::InvalidInput);
     }
-    let sealed = seal_aes256_gcm(key, plaintext, aad)?;
-    let tag_start = sealed
-        .ciphertext
+    let cap = plaintext
         .len()
-        .checked_sub(GCM_TAG_LEN)
-        .ok_or(CryptoError::OperationFailed)?;
-    let gcm_tag = &sealed.ciphertext[tag_start..];
-    let commitment = compute_cmt4_commitment(key, sealed.nonce, aad, gcm_tag)?;
+        .checked_add(GCM_TAG_LEN)
+        .ok_or(CryptoError::InvalidInput)?;
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce_bytes)
+        .map_err(|_| CryptoError::OperationFailed)?;
+
+    let mut buffer = Vec::with_capacity(cap);
+    buffer.extend_from_slice(plaintext);
+
+    let commitment = key.expose_read(|key_bytes| {
+        let unbound =
+            UnboundKey::new(&AES_256_GCM, key_bytes).map_err(|_| CryptoError::InvalidInput)?;
+        LessSafeKey::new(unbound)
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(aad),
+                &mut buffer,
+            )
+            .map_err(|_| CryptoError::OperationFailed)?;
+        let gcm_tag = buffer
+            .get(buffer.len().saturating_sub(GCM_TAG_LEN)..)
+            .ok_or(CryptoError::OperationFailed)?;
+        Ok::<_, CryptoError>(compute_cmt4_raw(
+            key_bytes,
+            nonce_bytes,
+            aad_len,
+            aad,
+            gcm_tag,
+        ))
+    })??;
+
     Ok(CommittedSealedBox {
-        nonce: sealed.nonce,
+        nonce: nonce_bytes,
         commitment,
-        ciphertext: sealed.ciphertext,
+        ciphertext: buffer,
     })
 }
 
@@ -159,33 +282,45 @@ pub fn open_kc_aes256_gcm(
     box_kc: &CommittedSealedBox,
     aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
-    if aad.is_empty() || box_kc.ciphertext.len() < GCM_TAG_LEN {
+    let aad_len = u32::try_from(aad.len()).map_err(|_| CryptoError::InvalidInput)?;
+    if aad_len == 0 || box_kc.ciphertext.len() < GCM_TAG_LEN {
         return Err(CryptoError::InvalidInput);
     }
-    let gcm_tag = &box_kc.ciphertext[box_kc.ciphertext.len() - GCM_TAG_LEN..];
-    let expected = compute_cmt4_commitment(key, box_kc.nonce, aad, gcm_tag)?;
-    if !ct_eq(&expected, &box_kc.commitment) {
-        return Err(CryptoError::OperationFailed);
-    }
     let mut buffer = box_kc.ciphertext.clone();
-    open_aes256_gcm_in_place(key, &mut buffer, box_kc.nonce, aad)?;
+    let pt_len = key.expose_read(|key_bytes| {
+        let gcm_tag = &buffer[buffer.len() - GCM_TAG_LEN..];
+        let expected = compute_cmt4_raw(key_bytes, box_kc.nonce, aad_len, aad, gcm_tag);
+        if !ct_eq(&expected, &box_kc.commitment) {
+            return Err(CryptoError::OperationFailed);
+        }
+        let unbound =
+            UnboundKey::new(&AES_256_GCM, key_bytes).map_err(|_| CryptoError::InvalidInput)?;
+        let pt = LessSafeKey::new(unbound)
+            .open_in_place(
+                Nonce::assume_unique_for_key(box_kc.nonce),
+                Aad::from(aad),
+                &mut buffer,
+            )
+            .map_err(|_| CryptoError::OperationFailed)?;
+        Ok::<_, CryptoError>(pt.len())
+    })??;
+    buffer.truncate(pt_len);
     Ok(Zeroizing::new(buffer))
 }
 
 #[inline]
-fn compute_cmt4_commitment(
-    key: &DerivedKey,
+fn compute_cmt4_raw(
+    key_bytes: &[u8; 32],
     nonce: [u8; NONCE_LEN],
+    aad_len: u32,
     aad: &[u8],
     gcm_tag: &[u8],
-) -> Result<[u8; COMMITMENT_LEN], CryptoError> {
-    key.expose_read(|kb| {
-        let mut hasher = blake3::Hasher::new_keyed(kb);
-        hasher.update(b"otter:kc:");
-        hasher.update(&nonce);
-        hasher.update(&(aad.len() as u32).to_be_bytes());
-        hasher.update(aad);
-        hasher.update(gcm_tag);
-        *hasher.finalize().as_bytes()
-    })
+) -> [u8; COMMITMENT_LEN] {
+    let mut hasher = blake3::Hasher::new_keyed(key_bytes);
+    hasher.update(b"otter:kc:");
+    hasher.update(&nonce);
+    hasher.update(&aad_len.to_be_bytes());
+    hasher.update(aad);
+    hasher.update(gcm_tag);
+    *hasher.finalize().as_bytes()
 }

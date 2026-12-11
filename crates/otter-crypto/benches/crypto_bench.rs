@@ -5,8 +5,9 @@ use otter_crypto::{
     compute_session_verifier, derive_master_keys_2skd, merkle_leaf_hash, opaque_client_login_start,
     opaque_client_register_start, open_aes256_gcm_in_place, open_kc_aes256_gcm,
     reconstruct_secret_key, respond_hybrid_pairing, seal_aes256_gcm_in_place, seal_kc_aes256_gcm,
-    split_secret_key, verify_inclusion, verify_session_password, DerivedKey, GuardedSecret,
-    HybridPairingInitiator, KdfConfig, MerkleTree, OpaqueServerKeypair, SecretKey,
+    split_secret_key, verify_inclusion, verify_session_password, with_aes256_gcm_session,
+    DerivedKey, GuardedSecret, HybridPairingInitiator, KdfConfig, MerkleTree, OpaqueServerKeypair,
+    SecretKey,
 };
 
 fn bench_otter_crypto(c: &mut Criterion) {
@@ -55,6 +56,21 @@ fn bench_otter_crypto(c: &mut Criterion) {
     let kc_box = seal_kc_aes256_gcm(&key, &[0xAB; 512], aad).unwrap();
     c.bench_function("kc_aes256_gcm_open_512b", |b| {
         b.iter(|| open_kc_aes256_gcm(black_box(&key), black_box(&kc_box), black_box(aad)).unwrap());
+    });
+
+    c.bench_function("aes256_gcm_session_batch_100_open", |b| {
+        let mut items: Vec<Vec<u8>> = (0..100).map(|_| payload.clone()).collect();
+        b.iter(|| {
+            with_aes256_gcm_session(black_box(&key), |sess| {
+                for item in &mut items {
+                    item.clear();
+                    item.extend_from_slice(&payload);
+                    sess.open_in_place(item, nonce, black_box(aad))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        });
     });
 
     let leaves: Vec<[u8; 32]> = (0..1000)

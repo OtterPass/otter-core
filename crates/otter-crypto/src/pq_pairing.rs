@@ -94,7 +94,7 @@ impl HybridPairingInitiator {
             &peer_bundle.x25519_public,
             &self.mlkem_ek_bytes,
             &peer_bundle.mlkem_ciphertext,
-        );
+        )?;
 
         let peer_x25519 = UnparsedPublicKey::new(&X25519, &peer_bundle.x25519_public);
         agreement::agree_ephemeral(self.x25519_priv, &peer_x25519, |x25519_ss| {
@@ -129,7 +129,7 @@ pub fn respond_hybrid_pairing(
         &x25519_public,
         &initiator_bundle.mlkem_encapsulation_key,
         &mlkem_ciphertext,
-    );
+    )?;
 
     let peer_x25519 = UnparsedPublicKey::new(&X25519, &initiator_bundle.x25519_public);
     let (derived_key, sas) = agreement::agree_ephemeral(my_priv, &peer_x25519, |x25519_ss| {
@@ -152,16 +152,18 @@ fn compute_transcript_digest(
     resp_x25519: &[u8; 32],
     mlkem_ek: &[u8],
     mlkem_ct: &[u8],
-) -> [u8; 32] {
+) -> Result<[u8; 32], CryptoError> {
+    let ek_len = u32::try_from(mlkem_ek.len()).map_err(|_| CryptoError::InvalidInput)?;
+    let ct_len = u32::try_from(mlkem_ct.len()).map_err(|_| CryptoError::InvalidInput)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"otter:pq-transcript:");
     hasher.update(init_x25519);
     hasher.update(resp_x25519);
-    hasher.update(&(mlkem_ek.len() as u32).to_be_bytes());
+    hasher.update(&ek_len.to_be_bytes());
     hasher.update(mlkem_ek);
-    hasher.update(&(mlkem_ct.len() as u32).to_be_bytes());
+    hasher.update(&ct_len.to_be_bytes());
     hasher.update(mlkem_ct);
-    *hasher.finalize().as_bytes()
+    Ok(*hasher.finalize().as_bytes())
 }
 
 fn combine_hybrid_secrets(
@@ -187,10 +189,10 @@ fn combine_hybrid_secrets(
         .fill(&mut key_raw)
         .map_err(|_| CryptoError::OperationFailed)?;
 
-    let mut sas_raw = [0u8; KEY_LEN];
+    let mut sas_raw = Zeroizing::new([0u8; KEY_LEN]);
     prk.expand(&[b"otter:pq-pair-sas"], Len32)
         .map_err(|_| CryptoError::OperationFailed)?
-        .fill(&mut sas_raw)
+        .fill(sas_raw.as_mut())
         .map_err(|_| CryptoError::OperationFailed)?;
     let code = u32::from_be_bytes([sas_raw[0], sas_raw[1], sas_raw[2], sas_raw[3]]) % 1_000_000;
     Ok((DerivedKey::from_bytes(key_raw)?, format!("{code:06}")))

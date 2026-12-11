@@ -3,7 +3,7 @@
 //! Uses RFC 6962 odd-node promotion and binds explicit `leaf_count_be` into the root digest
 //! so `CVE-2012-2459`-style odd-leaf duplication yields a strictly distinct Merkle root.
 
-use crate::{kdf::DerivedKey, memory::ct_eq};
+use crate::{error::CryptoError, kdf::DerivedKey, memory::ct_eq};
 
 pub const DIGEST_LEN: usize = 32;
 
@@ -13,14 +13,16 @@ pub fn merkle_leaf_hash(
     item_id: &[u8],
     revision: u64,
     envelope_mac: &[u8],
-) -> Result<[u8; DIGEST_LEN], crate::error::CryptoError> {
+) -> Result<[u8; DIGEST_LEN], CryptoError> {
+    let id_len = u32::try_from(item_id.len()).map_err(|_| CryptoError::InvalidInput)?;
+    let mac_len = u32::try_from(envelope_mac.len()).map_err(|_| CryptoError::InvalidInput)?;
     merkle_key.expose_read(|key| {
         let mut hasher = blake3::Hasher::new_keyed(key);
         hasher.update(b"otter:merkle-leaf:");
-        hasher.update(&(item_id.len() as u32).to_be_bytes());
+        hasher.update(&id_len.to_be_bytes());
         hasher.update(item_id);
         hasher.update(&revision.to_be_bytes());
-        hasher.update(&(envelope_mac.len() as u32).to_be_bytes());
+        hasher.update(&mac_len.to_be_bytes());
         hasher.update(envelope_mac);
         *hasher.finalize().as_bytes()
     })
@@ -141,22 +143,45 @@ pub fn verify_inclusion(
     expected_root: &[u8; DIGEST_LEN],
     leaf: &[u8; DIGEST_LEN],
     proof: &MerkleProof,
-) -> Result<bool, crate::error::CryptoError> {
-    if proof.leaf_count == 0 || (proof.leaf_index as u64) >= proof.leaf_count {
+) -> Result<bool, CryptoError> {
+    let mut idx = u64::try_from(proof.leaf_index).map_err(|_| CryptoError::InvalidInput)?;
+    let mut level_len = proof.leaf_count;
+    if level_len == 0 || idx >= level_len {
         return Ok(false);
     }
-    merkle_key.expose_read(|key| {
+
+    let mut step_cursor = 0usize;
+    let res = merkle_key.expose_read(|key| {
         let mut current = *leaf;
-        for step in &proof.steps {
-            current = if step.sibling_on_right {
-                hash_pair(key, &current, &step.sibling)
+        while level_len > 1 {
+            if idx % 2 == 0 {
+                if idx + 1 < level_len {
+                    let step = match proof.steps.get(step_cursor) {
+                        Some(s) if s.sibling_on_right => s,
+                        _ => return false,
+                    };
+                    step_cursor += 1;
+                    current = hash_pair(key, &current, &step.sibling);
+                }
             } else {
-                hash_pair(key, &step.sibling, &current)
-            };
+                let step = match proof.steps.get(step_cursor) {
+                    Some(s) if !s.sibling_on_right => s,
+                    _ => return false,
+                };
+                step_cursor += 1;
+                current = hash_pair(key, &step.sibling, &current);
+            }
+            idx /= 2;
+            level_len = level_len.div_ceil(2);
+        }
+
+        if step_cursor != proof.steps.len() {
+            return false;
         }
         let candidate_root = finalize_root(key, proof.leaf_count, &current);
         ct_eq(&candidate_root, expected_root)
-    })
+    })?;
+    Ok(res)
 }
 
 #[inline]

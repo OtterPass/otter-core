@@ -21,8 +21,9 @@ pub mod stream;
 
 pub use aead::{
     open_aes256_gcm, open_aes256_gcm_in_place, open_kc_aes256_gcm, seal_aes256_gcm,
-    seal_aes256_gcm_in_place, seal_aes256_gcm_with_nonce, seal_kc_aes256_gcm, CommittedSealedBox,
-    SealedBox, COMMITMENT_LEN, NONCE_LEN,
+    seal_aes256_gcm_in_place, seal_aes256_gcm_with_nonce, seal_kc_aes256_gcm,
+    with_aes256_gcm_session, Aes256GcmSession, CommittedSealedBox, SealedBox, COMMITMENT_LEN,
+    NONCE_LEN,
 };
 pub use error::CryptoError;
 pub use guarded::GuardedSecret;
@@ -52,7 +53,7 @@ pub use pq_pairing::{
 };
 pub use secret_key::{Ot1StackBuf, SecretKey, SECRET_KEY_LEN};
 pub use shamir::{
-    reconstruct_secret_key, split_secret_key, split_with_coeffs, ShamirShare, MAX_SHARE_COUNT,
-    MIN_SHARE_THRESHOLD,
+    reconstruct_secret_key, split_secret_key, split_with_coeffs, Ot1sStackBuf, ShamirShare,
+    MAX_SHARE_COUNT, MIN_SHARE_THRESHOLD,
 };
 pub use stream::{open_stream, seal_stream, STREAM_CHUNK_SIZE};

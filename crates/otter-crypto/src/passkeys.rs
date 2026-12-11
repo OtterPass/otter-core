@@ -2,10 +2,7 @@
 
 use ring::{
     rand::SystemRandom,
-    signature::{
-        EcdsaKeyPair, Ed25519KeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING,
-        ECDSA_P256_SHA256_FIXED_SIGNING,
-    },
+    signature::{EcdsaKeyPair, Ed25519KeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
 };
 use zeroize::Zeroizing;
 
@@ -62,7 +59,6 @@ pub fn sign_passkey_assertion(
             let sig = pair
                 .sign(&rng, message)
                 .map_err(|_| CryptoError::OperationFailed)?;
-            let _ = &ECDSA_P256_SHA256_FIXED_SIGNING;
             Ok(sig.as_ref().to_vec())
         }
         PasskeyAlgorithm::Ed25519 => {

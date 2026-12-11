@@ -8,10 +8,11 @@ use otter_crypto::{
     open_keyslot_to_derived_key, open_stream, passkey_public_key, reconstruct_secret_key,
     respond_hybrid_pairing, seal_aes256_gcm_in_place, seal_aes256_gcm_with_nonce,
     seal_kc_aes256_gcm, seal_keyslot_frame, seal_stream, sign_passkey_assertion, split_secret_key,
-    split_with_coeffs, verify_inclusion, verify_session_password, ClientLoginState, ClientRegState,
-    CryptoError, DerivedKey, GuardedSecret, HybridPairingInitiator, KdfConfig, KeyslotKind,
-    MerkleTree, OpaqueServerKeypair, PasskeyAlgorithm, SealedBox, SecretKey, ServerLoginState,
-    ShamirShare, KEYSLOT_FRAME_LEN, STREAM_CHUNK_SIZE,
+    split_with_coeffs, verify_inclusion, verify_session_password, with_aes256_gcm_session,
+    ClientLoginState, ClientRegState, CryptoError, DerivedKey, GuardedSecret,
+    HybridPairingInitiator, KdfConfig, KeyslotKind, MerkleTree, OpaqueServerKeypair,
+    PasskeyAlgorithm, SealedBox, SecretKey, ServerLoginState, ShamirShare, KEYSLOT_FRAME_LEN,
+    STREAM_CHUNK_SIZE,
 };
 use proptest::prelude::*;
 use ring::signature::{self, UnparsedPublicKey};
@@ -134,6 +135,7 @@ fn shamir_gf256_vectors_match_frozen_json() {
         assert_eq!(actual.index, expected.index);
         let actual_hex = actual.expose_value(|v| hex::encode(v)).unwrap();
         assert_eq!(actual_hex, expected.value_hex);
+        assert_eq!(actual.to_ot1s_stack().unwrap().as_str(), &expected.ot1s);
         assert_eq!(&*actual.to_ot1s_string().unwrap(), &expected.ot1s);
         let parsed = ShamirShare::parse_ot1s(&expected.ot1s).unwrap();
         parsed
@@ -425,6 +427,27 @@ fn keyslot_envelope_cmt4_kc_aead_and_stream_encryption_work() {
     unwrapped_dek
         .expose_read(|b| assert_eq!(b, &[0x11; 32]))
         .unwrap();
+
+    let mut bad_commit_slot = primary;
+    bad_commit_slot.commitment[0] ^= 0x01;
+    assert_eq!(
+        open_keyslot_to_derived_key(&muk, &bad_commit_slot, b"slot:1").err(),
+        Some(CryptoError::OperationFailed)
+    );
+
+    with_aes256_gcm_session(&muk, |sess| {
+        let mut batch = vec![b"row-1".to_vec(), b"row-2".to_vec()];
+        let mut nonces = Vec::new();
+        for item in &mut batch {
+            nonces.push(sess.seal_in_place(item, b"otter:batch")?);
+        }
+        for (item, n) in batch.iter_mut().zip(nonces) {
+            sess.open_in_place(item, n, b"otter:batch")?;
+        }
+        assert_eq!(batch, vec![b"row-1".to_vec(), b"row-2".to_vec()]);
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]
@@ -445,6 +468,18 @@ fn merkle_rejects_cve_2012_2459_odd_leaf_duplication() {
         tree_4.root(),
         "RFC 6962 promotion + leaf_count root binding must prevent odd-leaf duplication malleability"
     );
+
+    let mut proof = tree_4.prove_inclusion(0).unwrap();
+    assert!(verify_inclusion(&merkle_key, &tree_4.root(), &leaves_4_dup[0], &proof).unwrap());
+
+    let mut flipped_dir = proof.clone();
+    flipped_dir.steps[0].sibling_on_right = !flipped_dir.steps[0].sibling_on_right;
+    assert!(
+        !verify_inclusion(&merkle_key, &tree_4.root(), &leaves_4_dup[0], &flipped_dir).unwrap()
+    );
+
+    proof.leaf_index = 1;
+    assert!(!verify_inclusion(&merkle_key, &tree_4.root(), &leaves_4_dup[0], &proof).unwrap());
 }
 
 #[test]

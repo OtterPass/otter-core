@@ -4,27 +4,28 @@ use ring::{
     aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM},
     rand::{SecureRandom, SystemRandom},
 };
-use zeroize::Zeroizing;
 
 use crate::{
-    aead::{open_aes256_gcm_in_place, COMMITMENT_LEN, NONCE_LEN},
+    aead::{COMMITMENT_LEN, NONCE_LEN},
     error::CryptoError,
     kdf::{DerivedKey, KEY_LEN},
-    memory::ct_eq,
+    memory::{ct_eq, LockedPageBuf},
 };
 
 pub const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const GCM_TAG_LEN: usize = 16;
 const STREAM_SALT_LEN: usize = 16;
 
 /// Encrypts `reader` into `writer` with a 128-bit per-stream salt, derived ephemeral stream key,
-/// CMT-4 header commitment, and 64 KiB `AES-256-GCM-STREAM` chunks.
+/// CMT-4 header commitment, and 64 KiB `AES-256-GCM-STREAM` chunks inside page-locked buffers.
 pub fn seal_stream<R: Read, W: Write>(
     base_key: &DerivedKey,
     mut reader: R,
     mut writer: W,
     base_aad: &[u8],
 ) -> Result<(), CryptoError> {
-    if base_aad.is_empty() {
+    let aad_len = u32::try_from(base_aad.len()).map_err(|_| CryptoError::InvalidInput)?;
+    if aad_len == 0 {
         return Err(CryptoError::InvalidInput);
     }
 
@@ -33,8 +34,14 @@ pub fn seal_stream<R: Read, W: Write>(
         .fill(&mut stream_salt)
         .map_err(|_| CryptoError::OperationFailed)?;
 
-    let stream_key = derive_stream_key(base_key, &stream_salt)?;
-    let header_tag = compute_stream_header_commitment(&stream_key, &stream_salt, base_aad)?;
+    let mut key_page = LockedPageBuf::new_zeroed(KEY_LEN)?;
+    derive_stream_key_into(base_key, &stream_salt, key_page.as_mut_slice())?;
+    let header_tag =
+        compute_stream_header_commitment(key_page.as_slice(), &stream_salt, aad_len, base_aad);
+    let unbound = UnboundKey::new(&AES_256_GCM, key_page.as_slice())
+        .map_err(|_| CryptoError::OperationFailed)?;
+    let cipher = LessSafeKey::new(unbound);
+    drop(key_page);
 
     writer
         .write_all(&stream_salt)
@@ -43,11 +50,13 @@ pub fn seal_stream<R: Read, W: Write>(
         .write_all(&header_tag)
         .map_err(|_| CryptoError::OperationFailed)?;
 
-    let mut read_buf = Zeroizing::new(vec![0u8; STREAM_CHUNK_SIZE]);
-    let mut work_buf = Zeroizing::new(Vec::with_capacity(STREAM_CHUNK_SIZE + 16));
-    let mut aad_buf = Vec::with_capacity(14 + 8 + 1 + base_aad.len());
+    let mut work_page = LockedPageBuf::new_zeroed(STREAM_CHUNK_SIZE + GCM_TAG_LEN)?;
+    let mut aad_buf = Vec::with_capacity(13 + 8 + 1 + base_aad.len());
 
-    let mut filled = read_full_chunk(&mut reader, &mut read_buf)?;
+    let mut filled = read_full_chunk(
+        &mut reader,
+        &mut work_page.as_mut_slice()[..STREAM_CHUNK_SIZE],
+    )?;
     let mut chunk_idx: u64 = 0;
 
     loop {
@@ -58,26 +67,38 @@ pub fn seal_stream<R: Read, W: Write>(
             u8::from(read_exact_or_eof(&mut reader, &mut next_probe)? == 0)
         };
 
-        work_buf.clear();
-        work_buf.extend_from_slice(&read_buf[..filled]);
         build_stream_aad(&mut aad_buf, chunk_idx, is_final, base_aad);
         let nonce = make_chunk_nonce(chunk_idx);
-        seal_chunk_in_place(&stream_key, &mut work_buf, nonce, &aad_buf)?;
+        let buf = work_page.as_mut_slice();
+        let tag = cipher
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(&aad_buf),
+                &mut buf[..filled],
+            )
+            .map_err(|_| CryptoError::OperationFailed)?;
+        buf[filled..filled + GCM_TAG_LEN].copy_from_slice(tag.as_ref());
 
-        let frame_len = (work_buf.len() as u32).to_be_bytes();
+        let total_len = filled + GCM_TAG_LEN;
+        let frame_len = u32::try_from(total_len)
+            .map_err(|_| CryptoError::InvalidInput)?
+            .to_be_bytes();
         writer
             .write_all(&frame_len)
             .map_err(|_| CryptoError::OperationFailed)?;
         writer
-            .write_all(&work_buf)
+            .write_all(&buf[..total_len])
             .map_err(|_| CryptoError::OperationFailed)?;
 
         if is_final == 1 {
             break;
         }
         chunk_idx = chunk_idx.checked_add(1).ok_or(CryptoError::InvalidInput)?;
-        read_buf[0] = next_probe[0];
-        filled = 1 + read_full_chunk(&mut reader, &mut read_buf[1..])?;
+        work_page.as_mut_slice()[0] = next_probe[0];
+        filled = 1 + read_full_chunk(
+            &mut reader,
+            &mut work_page.as_mut_slice()[1..STREAM_CHUNK_SIZE],
+        )?;
     }
 
     Ok(())
@@ -90,7 +111,8 @@ pub fn open_stream<R: Read, W: Write>(
     mut writer: W,
     base_aad: &[u8],
 ) -> Result<(), CryptoError> {
-    if base_aad.is_empty() {
+    let aad_len = u32::try_from(base_aad.len()).map_err(|_| CryptoError::InvalidInput)?;
+    if aad_len == 0 {
         return Err(CryptoError::InvalidInput);
     }
 
@@ -103,31 +125,37 @@ pub fn open_stream<R: Read, W: Write>(
         .read_exact(&mut actual_hdr)
         .map_err(|_| CryptoError::OperationFailed)?;
 
-    let stream_key = derive_stream_key(base_key, &stream_salt)?;
-    let expected_hdr = compute_stream_header_commitment(&stream_key, &stream_salt, base_aad)?;
+    let mut key_page = LockedPageBuf::new_zeroed(KEY_LEN)?;
+    derive_stream_key_into(base_key, &stream_salt, key_page.as_mut_slice())?;
+    let expected_hdr =
+        compute_stream_header_commitment(key_page.as_slice(), &stream_salt, aad_len, base_aad);
     if !ct_eq(&expected_hdr, &actual_hdr) {
         return Err(CryptoError::OperationFailed);
     }
+    let unbound = UnboundKey::new(&AES_256_GCM, key_page.as_slice())
+        .map_err(|_| CryptoError::OperationFailed)?;
+    let cipher = LessSafeKey::new(unbound);
+    drop(key_page);
 
     let mut len_buf = [0u8; 4];
     if read_exact_or_eof(&mut reader, &mut len_buf)? != 4 {
         return Err(CryptoError::OperationFailed);
     }
 
-    let mut work_buf = Zeroizing::new(Vec::with_capacity(STREAM_CHUNK_SIZE + 16));
-    let mut aad_buf = Vec::with_capacity(14 + 8 + 1 + base_aad.len());
+    let mut work_page = LockedPageBuf::new_zeroed(STREAM_CHUNK_SIZE + GCM_TAG_LEN)?;
+    let mut aad_buf = Vec::with_capacity(13 + 8 + 1 + base_aad.len());
     let mut chunk_idx: u64 = 0;
 
     loop {
         let frame_len =
             usize::try_from(u32::from_be_bytes(len_buf)).map_err(|_| CryptoError::InvalidInput)?;
-        if !(16..=STREAM_CHUNK_SIZE + 16).contains(&frame_len) {
+        if !(GCM_TAG_LEN..=STREAM_CHUNK_SIZE + GCM_TAG_LEN).contains(&frame_len) {
             return Err(CryptoError::OperationFailed);
         }
 
-        work_buf.resize(frame_len, 0);
+        let buf = work_page.as_mut_slice();
         reader
-            .read_exact(&mut work_buf)
+            .read_exact(&mut buf[..frame_len])
             .map_err(|_| CryptoError::OperationFailed)?;
 
         let mut next_probe = [0u8; 1];
@@ -135,10 +163,17 @@ pub fn open_stream<R: Read, W: Write>(
 
         build_stream_aad(&mut aad_buf, chunk_idx, is_final, base_aad);
         let nonce = make_chunk_nonce(chunk_idx);
-        open_aes256_gcm_in_place(&stream_key, &mut work_buf, nonce, &aad_buf)?;
+        let pt_len = cipher
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(&aad_buf),
+                &mut buf[..frame_len],
+            )
+            .map_err(|_| CryptoError::OperationFailed)?
+            .len();
 
         writer
-            .write_all(&work_buf)
+            .write_all(&buf[..pt_len])
             .map_err(|_| CryptoError::OperationFailed)?;
 
         if is_final == 1 {
@@ -154,46 +189,38 @@ pub fn open_stream<R: Read, W: Write>(
     Ok(())
 }
 
-fn derive_stream_key(
+fn derive_stream_key_into(
     base_key: &DerivedKey,
     stream_salt: &[u8; STREAM_SALT_LEN],
-) -> Result<DerivedKey, CryptoError> {
-    let raw: [u8; KEY_LEN] = base_key.expose_read(|kb| {
+    out: &mut [u8],
+) -> Result<(), CryptoError> {
+    if out.len() != KEY_LEN {
+        return Err(CryptoError::InvalidInput);
+    }
+    base_key.expose_read(|kb| {
         let mut hasher = blake3::Hasher::new_keyed(kb);
         hasher.update(b"otter:stream-key:");
         hasher.update(stream_salt);
-        *hasher.finalize().as_bytes()
-    })?;
-    DerivedKey::from_bytes(raw)
-}
-
-fn compute_stream_header_commitment(
-    stream_key: &DerivedKey,
-    stream_salt: &[u8; STREAM_SALT_LEN],
-    base_aad: &[u8],
-) -> Result<[u8; COMMITMENT_LEN], CryptoError> {
-    stream_key.expose_read(|kb| {
-        let mut hasher = blake3::Hasher::new_keyed(kb);
-        hasher.update(b"otter:stream-hdr:");
-        hasher.update(stream_salt);
-        hasher.update(&(base_aad.len() as u32).to_be_bytes());
-        hasher.update(base_aad);
-        *hasher.finalize().as_bytes()
+        out.copy_from_slice(hasher.finalize().as_bytes());
     })
 }
 
-fn seal_chunk_in_place(
-    key: &DerivedKey,
-    buf: &mut Vec<u8>,
-    nonce: [u8; NONCE_LEN],
-    aad: &[u8],
-) -> Result<(), CryptoError> {
-    key.expose_read(|kb| {
-        let unbound = UnboundKey::new(&AES_256_GCM, kb).map_err(|_| CryptoError::InvalidInput)?;
-        LessSafeKey::new(unbound)
-            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(aad), buf)
-            .map_err(|_| CryptoError::OperationFailed)
-    })?
+fn compute_stream_header_commitment(
+    stream_key: &[u8],
+    stream_salt: &[u8; STREAM_SALT_LEN],
+    aad_len: u32,
+    base_aad: &[u8],
+) -> [u8; COMMITMENT_LEN] {
+    let mut key_arr = [0u8; KEY_LEN];
+    key_arr.copy_from_slice(stream_key);
+    let mut hasher = blake3::Hasher::new_keyed(&key_arr);
+    use zeroize::Zeroize;
+    key_arr.zeroize();
+    hasher.update(b"otter:stream-hdr:");
+    hasher.update(stream_salt);
+    hasher.update(&aad_len.to_be_bytes());
+    hasher.update(base_aad);
+    *hasher.finalize().as_bytes()
 }
 
 // Ephemeral per-stream `stream_key` allows monotonic 0-based chunk nonces with zero multi-stream collision risk.

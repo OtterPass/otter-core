@@ -78,8 +78,8 @@ impl OpaqueServerKeypair {
         Ok(Self(ServerSetup::<OtterOpaqueSuite>::new(&mut rng)))
     }
 
-    pub fn serialize(&self) -> Vec<u8> {
-        self.0.serialize().to_vec()
+    pub fn serialize(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.0.serialize().to_vec())
     }
 
     pub fn deserialize(bytes: &[u8]) -> Result<Self, CryptoError> {

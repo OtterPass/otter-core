@@ -5,13 +5,29 @@ use std::{
     ptr::{self, NonNull},
     sync::{
         atomic::{compiler_fence, Ordering},
-        Mutex,
+        Mutex, OnceLock,
     },
 };
 
 use zeroize::Zeroize;
 
 use crate::error::CryptoError;
+
+#[cfg(unix)]
+pub(crate) fn os_page_size() -> Result<usize, CryptoError> {
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    if let Some(&ps) = PAGE_SIZE.get() {
+        return Ok(ps);
+    }
+    // SAFETY: Querying system page size has no memory safety preconditions.
+    let raw_ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if raw_ps <= 0 {
+        return Err(CryptoError::OperationFailed);
+    }
+    let page_size = raw_ps as usize;
+    let _ = PAGE_SIZE.set(page_size);
+    Ok(page_size)
+}
 
 /// Secret bytes held in an OS-protected memory page flanked by `PROT_NONE` guard pages.
 ///
@@ -63,12 +79,7 @@ impl<const N: usize> GuardedSecret<N> {
 
     #[cfg(unix)]
     fn new_unix(secret: &mut [u8; N]) -> Result<Self, CryptoError> {
-        // SAFETY: Querying system page size has no memory safety preconditions.
-        let raw_ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if raw_ps <= 0 {
-            return Err(CryptoError::OperationFailed);
-        }
-        let page_size = raw_ps as usize;
+        let page_size = os_page_size()?;
         if N == 0 || N > page_size {
             return Err(CryptoError::InvalidInput);
         }
@@ -117,7 +128,16 @@ impl<const N: usize> GuardedSecret<N> {
                 }
                 ptr::copy_nonoverlapping(secret.as_ptr(), secret_ptr.as_ptr(), N);
                 secret.zeroize();
-                libc::mprotect(secret_ptr.as_ptr().cast(), page_size, libc::PROT_NONE) == 0
+                if libc::mprotect(secret_ptr.as_ptr().cast(), page_size, libc::PROT_NONE) == 0 {
+                    true
+                } else {
+                    for i in 0..N {
+                        ptr::write_volatile(secret_ptr.as_ptr().add(i), 0);
+                    }
+                    compiler_fence(Ordering::SeqCst);
+                    let _ = libc::munlock(secret_ptr.as_ptr().cast(), page_size);
+                    false
+                }
             }
         };
 
