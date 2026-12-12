@@ -12,7 +12,7 @@ for the `v0.2.0` milestone.
 |-------|-------|-------|
 | [`otter-crypto`](crates/otter-crypto) | **Implemented** | 2SKD, keyslots, `KC-AES-256-GCM`, `STREAM`, Shamir, Merkle, OPAQUE, PQ pairing, passkey signing, guarded memory |
 | [`otter-vault`](crates/otter-vault) | **In progress** | Typed item registry, encrypted item envelopes, bounded encrypted history |
-| [`otter-storage`](crates/otter-storage) | **Planned** | Encrypted SQLite persistence, migrations, `.otterbak`, importers |
+| [`otter-storage`](crates/otter-storage) | **In progress** | SQLCipher persistence, checksummed migrations; archive and importers next |
 | [`otter-sync-client`](crates/otter-sync-client) | **Planned** | Offline-first sync queue, revision reconciliation, wire DTOs |
 | [`otter-ffi`](crates/otter-ffi) | **Planned** | UniFFI bindings for Android (Kotlin) and Apple (Swift) |
 
@@ -24,7 +24,7 @@ create a vault, add a login, lock, unlock, search, and read a TOTP code.
 
 - [`crates/otter-crypto`](crates/otter-crypto) — 2SKD (`PBKDF2-HMAC-SHA256` + `128-bit` Secret Key + `HKDF-SHA256`), `AES-256-GCM`, and `zeroize` memory protection
 - [`crates/otter-vault`](crates/otter-vault) — Vault item domain registry and per-item encrypted envelopes
-- [`crates/otter-storage`](crates/otter-storage) — Encrypted SQLite persistence, migrations, `.otterbak` archive codec, and `1PUX`/CSV/JSON importers *(planned)*
+- [`crates/otter-storage`](crates/otter-storage) — SQLCipher persistence, checksummed migrations, and item CRUD; `.otterbak` archive and importers follow
 - [`crates/otter-sync-client`](crates/otter-sync-client) — Offline-first sync queue, revision reconciliation, and wire DTOs *(planned)*
 - [`crates/otter-ffi`](crates/otter-ffi) — UniFFI language bindings for Android (Kotlin) and Apple (Swift) *(planned)*
 
@@ -41,6 +41,8 @@ make formal        # TLA+ model check + Tamarin 2SKD proof
 - [`docs/ASSURANCE.md`](docs/ASSURANCE.md) — claims, threat model, and the gates
   behind each one.
 - [`docs/UNSAFE.md`](docs/UNSAFE.md) — audited `unsafe` inventory.
+- [`docs/STORAGE.md`](docs/STORAGE.md) — SQLCipher configuration, schema,
+  migration ledger, key rotation, and the storage failure model.
 - [`docs/SUPPLY-CHAIN.md`](docs/SUPPLY-CHAIN.md) — pinning, SBOM, provenance, and
   release verification.
 - [`SECURITY.md`](SECURITY.md) — vulnerability disclosure.

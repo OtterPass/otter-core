@@ -76,6 +76,27 @@ updates to keep review load bounded; security updates remain separate and are
 expected to land quickly. Every dependency update runs the full CI fortress,
 including Miri, sanitizers, fault injection, and the proptest suite.
 
+### Bundled native storage stack
+
+SQLCipher is compiled from the `sqlcipher-src` amalgamation rather than linked
+from the host. `otter-storage/build.rs` builds SQLCipher 4.21.0 (SQLite 3.54.1)
+with LibTomCrypt 1.18.2 and enables `SQLCIPHER_CRYPTO_LIBTOMCRYPT`, so the build
+does not depend on OpenSSL in any form and the `openssl`/`openssl-sys` ban stays
+intact.
+
+The license expression for `sqlcipher-src` contains SQLite's public-domain
+"blessing" and LibTomCrypt's WTFPL option. `deny.toml` accepts both through a
+crate-scoped `licenses.exceptions` entry for `sqlcipher-src`; the general
+allowlist does not grant them to any other dependency. The SQLCipher and
+LibTomCrypt sources are pinned by `Cargo.lock` through the `sqlcipher-src`
+checksum, and `docs/STORAGE.md` records the compile-time defines and runtime
+configuration.
+
+`RUSTSEC-2026-0459` (SQLite page-cache disclosure) does not apply: it affects
+SQLite before 3.54.0, while this build carries 3.54.1. `libsqlite3-sys` 0.39.0
+was the first release to bundle SQLite 3.54.0; this workspace uses `libsqlite3-sys`
+0.41.0 and provides the SQLCipher library from `sqlcipher-src` 421.0.0.
+
 ### Accepted advisories
 
 `cargo-deny` denies unlisted advisories. Two are explicitly accepted, with the

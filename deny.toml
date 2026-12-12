@@ -25,6 +25,14 @@ allow = [
     "Zlib",
 ]
 
+# SQLCipher's bundled SQLite is public-domain ("blessing") and LibTomCrypt
+# offers WTFPL. Both identifiers are scoped to the native-source crate; the
+# general allowlist does not accept them from anything else.
+[[licenses.exceptions]]
+name = "sqlcipher-src"
+version = "=421.0.0"
+allow = ["blessing", "WTFPL"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

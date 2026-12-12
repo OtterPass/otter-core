@@ -8,4 +8,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_debug_implementations)]
 
-pub use otter_vault::CryptoError;
+mod error;
+mod store;
+
+pub use error::StorageError;
+pub use otter_vault::{CryptoError, ItemEnvelope, ItemId, ItemMetadata, VaultItem};
+pub use store::{MigrationInfo, StoreTransaction, VaultStore};
