@@ -53,7 +53,11 @@ jobs:
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/otter --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/cargo/registry"
           cargo build -p otter-ffi --profile hardened --locked
       - name: Generate CycloneDX SBOM
+        # cargo-cyclonedx omits the required serialNumber when SOURCE_DATE_EPOCH
+        # is set (its byte-reproducible mode), but actions/attest requires it.
+        # The FFI binaries remain epoch-pinned; the SBOM is a report.
         run: |
+          unset SOURCE_DATE_EPOCH
           cargo cyclonedx --format json --spec-version 1.5 --describe crate --all
           mkdir -p dist
           cp crates/*/*.cdx.json dist/

@@ -105,7 +105,10 @@ so tag publishing needs a second pair of eyes.
    `panic=abort`, overflow checks, debuginfo stripped) with workspace paths
    remapped to `/otter`. Release builds never restore a compiler cache.
 4. Generate a CycloneDX 1.5 SBOM for every workspace crate with
-   `cargo-cyclonedx` 0.5.10.
+   `cargo-cyclonedx` 0.5.10. This step clears `SOURCE_DATE_EPOCH` because
+   cargo-cyclonedx omits the required `serialNumber` in reproducible mode; the
+   FFI binaries remain epoch-pinned, and the SBOM is a report, not a build
+   artifact.
 5. Bundle the static and shared FFI libraries, `Cargo.lock`, `LICENSE`,
    `README.md`, and the SBOMs, then write `SHA256SUMS`.
 6. Create a SLSA build-provenance attestation for every file under `dist/` and a
