@@ -36,8 +36,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
         with:
           toolchain: nightly-2026-12-01
-          # cargo-fuzz builds for musl by default.
-          targets: x86_64-unknown-linux-musl
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-fuzz@0.13.2
@@ -55,8 +53,10 @@ jobs:
         env:
           FUZZ_SECONDS: ${{ inputs.seconds || '900' }}
           FUZZ_TARGET: ${{ matrix.target }}
+        # cargo-fuzz defaults to musl, whose static libc is incompatible with
+        # ASAN on this nightly; the runner is glibc, so fuzz natively.
         run: >
-          cargo fuzz run "$FUZZ_TARGET" --
+          cargo fuzz run --target x86_64-unknown-linux-gnu "$FUZZ_TARGET" --
           -max_total_time="$FUZZ_SECONDS"
           -rss_limit_mb=4096
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
