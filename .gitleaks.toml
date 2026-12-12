@@ -1,0 +1,14 @@
+# Known-answer test vectors live under tests/vectors and intentionally contain
+# deterministic keys, passwords, and shares. They are public fixtures, not
+# credentials; exempt only the generic high-entropy rule so real secret formats
+# (private keys, tokens) are still reported.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "deterministic crypto known-answer test vectors"
+rules = ["generic-api-key"]
+paths = [
+    '''crates/otter-crypto/tests/vectors/.*''',
+]
