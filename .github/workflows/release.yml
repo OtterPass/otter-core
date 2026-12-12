@@ -40,6 +40,14 @@ jobs:
           tool: cargo-cyclonedx@0.5.10
       - name: Pin build epoch to the tagged commit
         run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Verify tag matches workspace version
+        run: |
+          version="$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "otter-ffi") | .version')"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "error: tag '$GITHUB_REF_NAME' does not match workspace version '$version' (expected 'v$version')" >&2
+            exit 1
+          fi
       - name: Build hardened FFI artifacts
         run: |
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/otter --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/cargo/registry"
