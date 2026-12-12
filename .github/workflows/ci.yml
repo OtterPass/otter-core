@@ -254,14 +254,15 @@ jobs:
     runs-on: ubuntu-24.04
     # Pre-1.0 API churn is expected; make this advisory until the first stable release.
     continue-on-error: true
+    # cargo-semver-checks 0.52 needs rustc >= 1.93; the workspace MSRV stays 1.90.
+    env:
+      RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@532739a547c01aa70c7d8df1c06fd72b37f86102 # 1.90.0
-        with:
-          toolchain: 1.90.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-semver-checks@0.52.0
