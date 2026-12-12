@@ -135,11 +135,15 @@ gh attestation verify libotter_ffi.so \
   --repo OtterPass/otter-core \
   --signer-workflow OtterPass/otter-core/.github/workflows/release.yml
 
-# 3. Verify the SBOM attestation.
-gh attestation verify otter-ffi.cdx.json \
+# 3. Verify the SBOM attestation for the FFI artifacts.
+gh attestation verify libotter_ffi.so \
   --repo OtterPass/otter-core \
+  --signer-workflow OtterPass/otter-core/.github/workflows/release.yml \
   --predicate-type https://cyclonedx.org/bom
 ```
+
+The SBOM is the attestation predicate; the signed subject is the FFI library, so
+verify the library rather than the `.cdx.json` file itself.
 
 Verification fails if the artifact digest differs, if the attestation was issued
 for another repository or workflow, or if the signing certificate chain cannot be
