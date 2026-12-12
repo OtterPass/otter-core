@@ -95,6 +95,9 @@ jobs:
   miri:
     name: miri
     runs-on: ubuntu-24.04
+    # rust-toolchain.toml pins 1.90.0; force the nightly that has Miri.
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-12-01
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -114,6 +117,9 @@ jobs:
   sanitizers:
     name: sanitizer (${{ matrix.sanitizer }})
     runs-on: ubuntu-24.04
+    # rust-toolchain.toml pins 1.90.0; sanitizers need the nightly compiler.
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-12-01
     strategy:
       fail-fast: false
       matrix:
@@ -188,23 +194,27 @@ jobs:
   audit:
     name: rustsec audit
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      issues: write # rustsec/audit-check opens a tracking issue for new advisories
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          # Keep in sync with the accepted advisories in deny.toml; the reasons
-          # and exit conditions live in docs/SUPPLY-CHAIN.md.
-          ignore: RUSTSEC-2026-0387, RUSTSEC-2026-0620
+          tool: cargo-audit@0.23.0
+      - name: Run cargo audit
+        # Keep in sync with the accepted advisories in deny.toml; the reasons
+        # and exit conditions live in docs/SUPPLY-CHAIN.md.
+        run: >
+          cargo audit
+          --ignore RUSTSEC-2026-0387
+          --ignore RUSTSEC-2026-0620
 
   fuzz:
     name: fuzz (${{ matrix.target }})
     runs-on: ubuntu-24.04
+    # rust-toolchain.toml pins 1.90.0; libFuzzer needs the nightly compiler.
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-12-01
     strategy:
       fail-fast: false
       matrix:
@@ -260,9 +270,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
-        with:
-          tool: actionlint@1.7.12
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          curl -fsSL -o /tmp/actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/actionlint.tar.gz -C "$HOME/.local/bin" actionlint
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: zizmor@1.33.1

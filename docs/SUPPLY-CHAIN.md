@@ -49,6 +49,7 @@ Pinned developer tools:
 |------|---------|---------|
 | `cargo-llvm-cov` | 0.9.4 | coverage gate |
 | `cargo-deny` | 0.22.3 | advisory/license/source gate |
+| `cargo-audit` | 0.23.0 | RustSec advisory gate |
 | `cargo-fuzz` | 0.13.2 | PR and nightly fuzzing |
 | `cargo-mutants` | 27.1.0 | weekly mutation testing |
 | `cargo-semver-checks` | 0.52.0 | advisory PR API check |

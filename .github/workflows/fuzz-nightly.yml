@@ -22,6 +22,9 @@ jobs:
     name: fuzz (${{ matrix.target }})
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    # rust-toolchain.toml pins 1.90.0; libFuzzer needs the nightly compiler.
+    env:
+      RUSTUP_TOOLCHAIN: nightly-2026-12-01
     strategy:
       fail-fast: false
       matrix:
