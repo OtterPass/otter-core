@@ -20,3 +20,8 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+    # dtolnay/rust-toolchain publishes a separate branch per toolchain
+    # (1.90.0, nightly, stable). Dependabot resolves every pin to the default
+    # branch and breaks the nightly jobs, so these pins are updated manually.
+    ignore:
+      - dependency-name: "dtolnay/rust-toolchain"
