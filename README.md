@@ -12,7 +12,7 @@ for the `v0.2.0` milestone.
 |-------|-------|-------|
 | [`otter-crypto`](crates/otter-crypto) | **Implemented** | 2SKD, keyslots, `KC-AES-256-GCM`, `STREAM`, Shamir, Merkle, OPAQUE, PQ pairing, passkey signing, guarded memory |
 | [`otter-vault`](crates/otter-vault) | **In progress** | Typed item registry, encrypted item envelopes, bounded encrypted history |
-| [`otter-storage`](crates/otter-storage) | **In progress** | SQLCipher persistence, checksummed migrations; archive and importers next |
+| [`otter-storage`](crates/otter-storage) | **In progress** | SQLCipher persistence, checksummed migrations, `.otterbak` v1 archives; CSV/Bitwarden importers next |
 | [`otter-sync-client`](crates/otter-sync-client) | **Planned** | Offline-first sync queue, revision reconciliation, wire DTOs |
 | [`otter-ffi`](crates/otter-ffi) | **Planned** | UniFFI bindings for Android (Kotlin) and Apple (Swift) |
 
@@ -24,7 +24,7 @@ create a vault, add a login, lock, unlock, search, and read a TOTP code.
 
 - [`crates/otter-crypto`](crates/otter-crypto) — 2SKD (`PBKDF2-HMAC-SHA256` + `128-bit` Secret Key + `HKDF-SHA256`), `AES-256-GCM`, and `zeroize` memory protection
 - [`crates/otter-vault`](crates/otter-vault) — Vault item domain registry and per-item encrypted envelopes
-- [`crates/otter-storage`](crates/otter-storage) — SQLCipher persistence, checksummed migrations, and item CRUD; `.otterbak` archive and importers follow
+- [`crates/otter-storage`](crates/otter-storage) — SQLCipher persistence, checksummed migrations, item CRUD, and encrypted `.otterbak` v1 archives; CSV/Bitwarden importers follow
 - [`crates/otter-sync-client`](crates/otter-sync-client) — Offline-first sync queue, revision reconciliation, and wire DTOs *(planned)*
 - [`crates/otter-ffi`](crates/otter-ffi) — UniFFI language bindings for Android (Kotlin) and Apple (Swift) *(planned)*
 

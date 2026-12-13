@@ -25,6 +25,15 @@ pub const ARGON2_BACKUP_MEMORY_KIB: u32 = 65_536;
 pub const ARGON2_BACKUP_ITERATIONS: u32 = 3;
 pub const ARGON2_BACKUP_PARALLELISM: u32 = 4;
 
+/// Upper bound on PBKDF2 iterations accepted from an `.otterbak` header.
+///
+/// Readers must not perform unbounded work chosen by an untrusted archive.
+pub const MAX_BACKUP_PBKDF2_ITERATIONS: u32 = 10_000_000;
+
+const BACKUP_2SKD_SALT: &[u8] = b"otter:backup:2skd";
+const BACKUP_SECRET_KEY_INFO: &[u8] = b"otter:backup-secret-key";
+const BACKUP_ARCHIVE_INFO: &[u8] = b"otter:backup-archive";
+
 pub struct DerivedKey(GuardedSecret<KEY_LEN>);
 
 impl DerivedKey {
@@ -259,6 +268,69 @@ pub fn derive_portable_argon2id(
         .hash_password_into(pw.as_slice(), salt, &mut out)
         .map_err(|_| CryptoError::OperationFailed)?;
     DerivedKey::from_bytes(out)
+}
+
+/// Derives the `.otterbak` v1 archive key from a master password and `OT1` key.
+///
+/// This is deliberately separate from [`derive_master_keys_2skd`]: an archive
+/// must be recoverable from the password, the `OT1` key, and its own header
+/// alone, without the original vault id or keyslot id. The final HKDF step
+/// domain-separates the archive key from every vault subkey.
+pub fn derive_backup_key_2skd(
+    password: &str,
+    secret_key: &SecretKey,
+    salt: &[u8],
+    iterations: u32,
+) -> Result<DerivedKey, CryptoError> {
+    if salt.len() != SALT_LEN
+        || !(MIN_PBKDF2_ITERATIONS..=MAX_BACKUP_PBKDF2_ITERATIONS).contains(&iterations)
+    {
+        return Err(CryptoError::InvalidInput);
+    }
+
+    let pw = normalize_password_locked(password)?;
+    let iterations = NonZeroU32::new(iterations).ok_or(CryptoError::InvalidInput)?;
+
+    let mut scratch = LockedPageBuf::new_zeroed(KEY_LEN * 3)?;
+    let (k_pw, rest) = scratch.as_mut_slice().split_at_mut(KEY_LEN);
+    let (k_sk, combined) = rest.split_at_mut(KEY_LEN);
+
+    pbkdf2::derive(PBKDF2_HMAC_SHA256, iterations, salt, pw.as_slice(), k_pw);
+
+    secret_key.expose_read(|sk_raw| {
+        let prk = hkdf::Salt::new(HKDF_SHA256, BACKUP_2SKD_SALT).extract(sk_raw);
+        expand_prk_into(&prk, BACKUP_SECRET_KEY_INFO, k_sk)
+    })??;
+
+    for (out, (pw_byte, sk_byte)) in combined.iter_mut().zip(k_pw.iter().zip(k_sk.iter())) {
+        *out = pw_byte ^ sk_byte;
+    }
+
+    let prk = hkdf::Salt::new(HKDF_SHA256, salt).extract(combined);
+    let mut raw = [0u8; KEY_LEN];
+    expand_prk_into(&prk, BACKUP_ARCHIVE_INFO, &mut raw)?;
+    DerivedKey::from_bytes(raw)
+}
+
+/// Derives the `.otterbak` v1 portable-passphrase archive key.
+///
+/// Portable mode uses the fixed Argon2id profile from `specs/04-storage.md`
+/// and a final HKDF step so the archive key is distinct from any other use of
+/// the same Argon2id output.
+pub fn derive_backup_key_portable(password: &str, salt: &[u8]) -> Result<DerivedKey, CryptoError> {
+    let argon = derive_portable_argon2id(
+        password,
+        salt,
+        ARGON2_BACKUP_MEMORY_KIB,
+        ARGON2_BACKUP_ITERATIONS,
+        ARGON2_BACKUP_PARALLELISM,
+    )?;
+    argon.expose_read(|raw| {
+        let prk = hkdf::Salt::new(HKDF_SHA256, salt).extract(raw);
+        let mut out = [0u8; KEY_LEN];
+        expand_prk_into(&prk, BACKUP_ARCHIVE_INFO, &mut out)?;
+        DerivedKey::from_bytes(out)
+    })?
 }
 
 pub fn hmac_sha256(key: &DerivedKey, data: &[u8]) -> Result<[u8; KEY_LEN], CryptoError> {
