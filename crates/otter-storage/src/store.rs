@@ -368,8 +368,14 @@ impl StoreTransaction<'_> {
     }
 }
 
+pub(crate) const MAX_VAULT_ID_LEN: usize = 128;
+
 fn validate_vault_id(vault_id: &str) -> Result<(), StorageError> {
-    if vault_id.is_empty() || vault_id.contains(':') || vault_id.len() > 128 {
+    if vault_id.is_empty()
+        || vault_id.len() > MAX_VAULT_ID_LEN
+        || vault_id.contains(':')
+        || vault_id.contains('\0')
+    {
         return Err(StorageError::InvalidVaultId);
     }
     Ok(())
@@ -1598,7 +1604,7 @@ mod tests {
     fn invalid_vault_ids_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vault.db");
-        for vault_id in ["", "vault:one"] {
+        for vault_id in ["", "vault:one", "vault\0one"] {
             assert!(matches!(
                 VaultStore::create(&path, &db_key(0x42), vault_id),
                 Err(StorageError::InvalidVaultId)

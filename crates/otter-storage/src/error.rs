@@ -53,6 +53,21 @@ pub enum StorageError {
     /// The linked SQLite library is plain SQLite rather than SQLCipher.
     #[error("SQLCipher support is not available")]
     SqlCipherUnavailable,
+    /// The archive is malformed, truncated, or failed authentication.
+    ///
+    /// This is deliberately one variant so a wrong password, a wrong secret
+    /// key, and a tampered archive are indistinguishable to the caller.
+    #[error("invalid or corrupted backup archive")]
+    InvalidArchive,
+    /// The archive declares a header version this build does not understand.
+    #[error("unsupported backup archive version {0}")]
+    UnsupportedArchiveVersion(u16),
+    /// The supplied credentials do not match the archive's derivation mode.
+    #[error("backup archive requires a different credential type")]
+    ArchiveModeMismatch,
+    /// Import requires an empty target vault in v1; merging is not supported.
+    #[error("backup import target vault is not empty")]
+    ArchiveTargetNotEmpty,
     /// The operating system refused an I/O operation.
     #[error("vault storage I/O failed")]
     Io(#[from] std::io::Error),

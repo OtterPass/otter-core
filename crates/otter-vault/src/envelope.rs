@@ -35,7 +35,7 @@ impl ItemMetadata {
     /// Builds the mandatory `AES-256-GCM` AAD from `specs/01-cryptography.md`:
     /// `otter:item:<vault_id>:<item_id>:<revision>`.
     fn aad(&self, vault_id: &str) -> Result<Vec<u8>, VaultError> {
-        if vault_id.is_empty() || vault_id.contains(':') {
+        if vault_id.is_empty() || vault_id.contains(':') || vault_id.contains('\0') {
             return Err(VaultError::InvalidVaultId);
         }
         Ok(format!("otter:item:{vault_id}:{}:{}", self.item_id, self.revision).into_bytes())
@@ -75,7 +75,7 @@ impl ItemEnvelope {
         metadata: ItemMetadata,
         item: &VaultItem,
     ) -> Result<Self, VaultError> {
-        if !item.validate(metadata.revision) {
+        if !item.is_valid(metadata.revision) {
             return Err(VaultError::InvalidPayload);
         }
         let aad = metadata.aad(vault_id)?;
@@ -125,7 +125,7 @@ impl ItemEnvelope {
         let plaintext = open_kc_aes256_gcm(item_seal_key, &sealed, &aad)?;
         let item: VaultItem =
             serde_json::from_slice(&plaintext).map_err(|_| VaultError::InvalidPayload)?;
-        if !item.validate(self.revision) {
+        if !item.is_valid(self.revision) {
             return Err(VaultError::InvalidPayload);
         }
         Ok(item)
@@ -205,5 +205,6 @@ mod tests {
     fn aad_rejects_empty_or_ambiguous_vault_ids() {
         assert!(metadata().aad("").is_err());
         assert!(metadata().aad("vault:one").is_err());
+        assert!(metadata().aad("vault\0one").is_err());
     }
 }

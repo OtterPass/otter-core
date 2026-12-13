@@ -251,6 +251,95 @@ different row with a valid database key could change them. Sync must authenticat
 timestamps and tombstones independently; this is tracked in
 [`OtterPass/specs#1`](https://github.com/OtterPass/specs/issues/1).
 
+Item envelopes and archive manifests reject unknown fields at every level.
+A payload written by a newer schema must carry its own version or stay inside a
+known field; silently ignored fields are not accepted.
+
+## Encrypted archives (`.otterbak`)
+
+`backup.rs` implements the v1 archive pinned in `specs/04-storage.md`. An archive
+is a full-vault encrypted snapshot, not a sync delta, and is read without the
+SQLCipher database or its key.
+
+```text
+64-byte outer header
+  magic "OTTR" | version | header length | mode | KDF id | flags
+  KDF parameters | 16-byte KDF salt | plaintext length | reserved
+AES-256-GCM-STREAM section (base AAD = b"otter:backup")
+  stream salt | CMT-4 header commitment | length-prefixed 64 KiB frames
+```
+
+The header is validated before any KDF work. Mode and KDF must be a fixed pair:
+`2SKD` with `PBKDF2-HMAC-SHA256`, or portable passphrase with `Argon2id`.
+PBKDF2 iterations are bounded to `600_000..=10_000_000`; the three Argon2id
+parameters must equal `65_536 KiB`, `t=3`, and `p=4`. Unknown versions, flags,
+KDF identifiers, modes, or non-zero reserved bytes are rejected.
+
+Two domain-separated derivations exist in `otter-crypto`:
+
+- `derive_backup_key_2skd` combines PBKDF2(password, header salt) with an
+  HKDF-derived value from the raw 16-byte `OT1` key, then applies a final HKDF
+  under info `b"otter:backup-archive"`.
+- `derive_backup_key_portable` runs the fixed Argon2id profile and applies the
+  same final HKDF.
+
+Neither path reuses a vault subkey, a vault identifier, or a keyslot identifier.
+An archive created for one vault can therefore be restored into a freshly
+initialized vault with a different `vault_id`.
+
+Export:
+
+- `export_archive` writes a 2SKD archive protected by the Master Password and
+  `OT1` key. `export_archive_with_iterations` exposes the bounded PBKDF2 work
+  factor for callers that preserve a user-selected value.
+- `export_archive_portable` requires a `PortableBackupConsent` token, so a
+  caller cannot select the single-secret format by accident.
+- `build_manifest` decrypts live items through `ItemEnvelope::open`, emits
+  tombstones as `item: null`, and sorts rows by ascending `item_id` UUID bytes.
+- The manifest is serialized into a zeroizing buffer, streamed into a `0600`
+  sibling temporary file, `fsync`ed, and atomically renamed over the
+  destination. The plaintext manifest is never written to disk. The destination
+  must never be the live database or a sidecar; the host owns that check because
+  `VaultStore` does not expose its path.
+- Item timestamps and tombstones live inside the manifest, so the stream AEAD
+  authenticates them even though the database row AAD does not.
+
+Read:
+
+- `inspect_archive` validates the header and returns the declared mode without
+  doing KDF work or authenticating the payload, so a UI can ask for the right
+  credential type.
+- `read_archive` parses the 64-byte header, checks the credential variant against
+  the declared mode, derives the archive key, and opens the STREAM section into a
+  zeroizing, length-limited writer.
+- The decrypted byte count must equal the header's `plaintext_len` exactly.
+  Truncation, trailing bytes, a bad final-chunk bit, a bad CMT-4 commitment, or
+  a wrong password/key all return `InvalidArchive`.
+- The manifest must fit `MAX_BACKUP_MANIFEST_BYTES` (1 GiB) and contain at most
+  `MAX_BACKUP_ITEMS` rows by default. `ArchiveLimits` exposes both ceilings, and
+  the `*_with_limits` entry points apply them while inspecting, reading,
+  importing, or restoring. Unknown fields, missing `deleted_at_ms`/`item` fields,
+  duplicate item IDs, revision 0, invalid history, and live/tombstone shape
+  mismatches are rejected.
+
+Import:
+
+- `import_manifest` first re-validates the manifest, then checks inside an
+  immediate transaction that the target store has no rows. A non-empty target is
+  `ArchiveTargetNotEmpty`; v1 never merges.
+- Live rows are re-sealed under the destination `vault_id`, `ItemSealKey`,
+  `item_id`, and revision. Tombstones are authenticated but dropped and counted
+  in `ImportReport::tombstones_skipped`, because an empty vault has nothing to
+  delete.
+- `restore_archive` combines `read_archive` and `import_manifest`.
+
+Diagnostics never include the manifest, item titles, usernames, or secret values.
+The archive path is the only filesystem name exposed in errors.
+
+Export derives only the archive key. It never re-derives the MUK or any vault
+subkey, so an unlocked session that re-prompts for the password is performing a
+fresh credential verification, not a second cold unlock.
+
 ## Rekeying
 
 `VaultStore::rekey` checkpoints the WAL, issues `PRAGMA rekey = "x'<new hex>'"`,
@@ -261,9 +350,9 @@ and forces a page read. Use it when:
 - the host rotates its device-wrapped database key.
 
 The operation rewrites every page. Treat it as a maintenance action: no other
-connections, a charged battery, and a backup (once `.otterbak` lands in #12).
-A failed rekey leaves the original key in place; a successful one invalidates the
-old key immediately.
+connections, a charged battery, and a fresh `.otterbak` snapshot first. A failed
+rekey leaves the original key in place; a successful one invalidates the old key
+immediately.
 
 ## Integrity verification
 
@@ -298,6 +387,10 @@ error.
 | maintenance checkpoint blocked by another connection | `Busy` |
 | missing item | `NotFound` |
 | envelope identity mismatch, invalid revision/timestamp, or short ciphertext | `InvalidPayload` |
+| malformed, truncated, wrong-key, or tampered archive | `InvalidArchive` |
+| archive header version newer than this build | `UnsupportedArchiveVersion` |
+| archive mode does not match the supplied credential type | `ArchiveModeMismatch` |
+| restore into a non-empty vault | `ArchiveTargetNotEmpty` |
 | SQLCipher or SQLite I/O failure | `Io` / `Database` |
 
 `Database` keeps the `rusqlite::Error` as a source for local logs but its display
@@ -329,14 +422,25 @@ The unit suite covers:
 - tampered ciphertext inside a valid SQLCipher row and a corrupted page detected
   by `verify_integrity`;
 - malformed row identifiers and BLOB lengths;
-- property tests for `u64` timestamps and arbitrary ciphertext blobs.
+- 2SKD and portable archive round-trips, NFKC password equivalence, the pinned
+  header layout, and canonical item ordering;
+- wrong password, wrong `OT1` key, wrong credential type, tampered header fields,
+  bad lengths, flipped ciphertext, truncation, and trailing bytes;
+- tombstone export, empty-target-only import, re-import rejection, and
+  manifest/item limit enforcement before and after decryption;
+- archive file permissions and absence of manifest plaintext in the file;
+- property tests for `u64` timestamps, arbitrary ciphertext blobs, arbitrary
+  header bytes, and arbitrary manifest JSON bytes.
 
 `cargo test -p otter-storage` runs the suite. CI also runs clippy, rustdoc,
 workspace tests, `cargo-deny`, and the coverage gate, which exercises this crate.
 
 ## Deliberate limits
 
-- No archive export/import yet; that is #12.
+- v1 archives restore only into an empty vault; merging and conflict resolution
+  belong to sync, not disaster recovery.
+- v1 import drops tombstone rows because the target is empty and there is
+  nothing to delete.
 - No CSV/Bitwarden importer yet; that is #13.
 - No multi-process coordinator. One `VaultStore` per process; SQLite provides
   file locking, but the host should not open the same vault from two app

@@ -3,18 +3,18 @@
 use std::io::Cursor;
 
 use otter_crypto::{
-    compute_audit_chain_mac, compute_session_verifier, ct_eq, derive_master_keys_2skd,
-    derive_portable_argon2id, derive_vault_subkeys, generate_passkey_pkcs8, harden_process_memory,
-    hmac_sha256, merkle_leaf_hash, opaque_client_login_start, opaque_client_register_start,
-    open_aes256_gcm, open_aes256_gcm_in_place, open_kc_aes256_gcm, open_keyslot_frame,
-    open_keyslot_to_derived_key, open_stream, passkey_public_key, reconstruct_secret_key,
-    respond_hybrid_pairing, seal_aes256_gcm_in_place, seal_aes256_gcm_with_nonce,
-    seal_kc_aes256_gcm, seal_keyslot_frame, seal_stream, sign_passkey_assertion, split_secret_key,
-    split_with_coeffs, verify_inclusion, verify_session_password, with_aes256_gcm_session,
-    ClientLoginState, ClientRegState, CryptoError, DerivedKey, GuardedSecret,
-    HybridPairingInitiator, KdfConfig, KeyslotKind, MerkleTree, OpaqueServerKeypair,
-    PasskeyAlgorithm, SealedBox, SecretKey, ServerLoginState, ShamirShare, KEYSLOT_FRAME_LEN,
-    STREAM_CHUNK_SIZE,
+    compute_audit_chain_mac, compute_session_verifier, ct_eq, derive_backup_key_2skd,
+    derive_backup_key_portable, derive_master_keys_2skd, derive_portable_argon2id,
+    derive_vault_subkeys, generate_passkey_pkcs8, harden_process_memory, hmac_sha256,
+    merkle_leaf_hash, opaque_client_login_start, opaque_client_register_start, open_aes256_gcm,
+    open_aes256_gcm_in_place, open_kc_aes256_gcm, open_keyslot_frame, open_keyslot_to_derived_key,
+    open_stream, passkey_public_key, reconstruct_secret_key, respond_hybrid_pairing,
+    seal_aes256_gcm_in_place, seal_aes256_gcm_with_nonce, seal_kc_aes256_gcm, seal_keyslot_frame,
+    seal_stream, sign_passkey_assertion, split_secret_key, split_with_coeffs, verify_inclusion,
+    verify_session_password, with_aes256_gcm_session, ClientLoginState, ClientRegState,
+    CryptoError, DerivedKey, GuardedSecret, HybridPairingInitiator, KdfConfig, KeyslotKind,
+    MerkleTree, OpaqueServerKeypair, PasskeyAlgorithm, SealedBox, SecretKey, ServerLoginState,
+    ShamirShare, KEYSLOT_FRAME_LEN, STREAM_CHUNK_SIZE,
 };
 use proptest::prelude::*;
 use ring::signature::{self, UnparsedPublicKey};
@@ -639,6 +639,76 @@ fn guarded_secret_wipeonfork_zeroes_child_page() {
 
     guarded
         .expose_read(|bytes| assert_eq!(bytes, &[0xA7; 32]))
+        .unwrap();
+}
+
+#[test]
+fn backup_archive_kdfs_match_pinned_vectors_and_reject_bad_parameters() {
+    let vecs: TwoSkdVectors =
+        serde_json::from_str(include_str!("vectors/2skd-pbkdf2.json")).unwrap();
+    let sk = SecretKey::parse_ot1(&vecs.secret_key_ot1).unwrap();
+    let salt = hex::decode(&vecs.kdf_salt_hex).unwrap();
+
+    // Independent PBKDF2 + HKDF cross-check for the v1 2SKD archive key.
+    let composed = derive_backup_key_2skd(
+        &vecs.password_nfkc_composed,
+        &sk,
+        &salt,
+        vecs.pbkdf2_iterations,
+    )
+    .unwrap();
+    composed
+        .expose_read(|key| {
+            assert_eq!(
+                hex::encode(key),
+                "f9c68f917adf010ba060d319993bf2481ffc3d7c6ec90b8a51e14ad8019996bd"
+            );
+        })
+        .unwrap();
+
+    // NFKC must make composed and decomposed spellings identical.
+    let decomposed = derive_backup_key_2skd(
+        &vecs.password_nfkc_decomposed,
+        &sk,
+        &salt,
+        vecs.pbkdf2_iterations,
+    )
+    .unwrap();
+    composed
+        .expose_read(|a| decomposed.expose_read(|b| assert!(ct_eq(a, b))).unwrap())
+        .unwrap();
+
+    assert!(matches!(
+        derive_backup_key_2skd(&vecs.password_nfkc_composed, &sk, &salt, 599_999),
+        Err(CryptoError::InvalidInput)
+    ));
+    assert!(matches!(
+        derive_backup_key_2skd(&vecs.password_nfkc_composed, &sk, &salt, 10_000_001),
+        Err(CryptoError::InvalidInput)
+    ));
+    assert!(matches!(
+        derive_backup_key_2skd(&vecs.password_nfkc_composed, &sk, &salt[1..], 650_000),
+        Err(CryptoError::InvalidInput)
+    ));
+
+    // Portable mode must be deterministic and domain-separated from raw Argon2id.
+    let portable = derive_backup_key_portable(&vecs.password_nfkc_composed, &salt).unwrap();
+    let raw_argon =
+        derive_portable_argon2id(&vecs.password_nfkc_composed, &salt, 65_536, 3, 4).unwrap();
+    portable
+        .expose_read(|archive| {
+            raw_argon
+                .expose_read(|raw| assert!(!ct_eq(archive, raw)))
+                .unwrap();
+        })
+        .unwrap();
+    let portable_again = derive_backup_key_portable(&vecs.password_nfkc_decomposed, &salt).unwrap();
+    portable
+        .expose_read(|a| {
+            portable_again
+                .expose_read(|b| assert!(ct_eq(a, b)))
+                .unwrap()
+        })
         .unwrap();
 }
 

@@ -51,6 +51,7 @@ impl fmt::Display for ItemId {
 
 /// Typed payload stored inside an encrypted item envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ItemPayload {
     /// Website or application login.
@@ -77,6 +78,7 @@ impl Drop for ItemPayload {
 
 /// Login entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct LoginItem {
     /// Human-readable title.
     pub title: String,
@@ -131,6 +133,7 @@ pub enum OtpAlgorithm {
 
 /// TOTP/HOTP/Steam configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct OtpConfig {
     /// OTP family.
     #[zeroize(skip)]
@@ -156,6 +159,7 @@ pub struct OtpConfig {
 
 /// Standalone authenticator entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthenticatorItem {
     /// OTP configuration.
     pub config: OtpConfig,
@@ -173,6 +177,7 @@ pub enum PasskeyAlgorithm {
 
 /// WebAuthn credential material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct PasskeyCredential {
     /// Credential identifier.
     pub credential_id: Vec<u8>,
@@ -196,6 +201,7 @@ pub struct PasskeyCredential {
 
 /// Standalone passkey entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct PasskeyItem {
     /// Relying-party identifier.
     pub rp_id: String,
@@ -234,6 +240,7 @@ pub enum SshPromptPolicy {
 
 /// SSH key entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct SshKeyItem {
     /// Human-readable title.
     pub title: String,
@@ -256,6 +263,7 @@ pub struct SshKeyItem {
 
 /// Structured secure note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct SecureNoteItem {
     /// Human-readable title.
     pub title: String,
@@ -268,6 +276,7 @@ pub struct SecureNoteItem {
 
 /// Payment card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct CardItem {
     /// Human-readable title.
     pub title: String,
@@ -288,6 +297,7 @@ pub struct CardItem {
 
 /// Billing address metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct BillingAddress {
     /// Street address.
     #[serde(default)]
@@ -311,6 +321,7 @@ pub struct BillingAddress {
 
 /// Developer secret bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct SecretEnvironmentItem {
     /// Bundle name.
     pub name: String,
@@ -321,6 +332,7 @@ pub struct SecretEnvironmentItem {
 
 /// One environment variable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvironmentEntry {
     /// Variable name.
     pub key: String,
@@ -330,6 +342,7 @@ pub struct EnvironmentEntry {
 
 /// Additional protected field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct CustomField {
     /// Field name.
     pub name: String,
@@ -339,6 +352,7 @@ pub struct CustomField {
 
 /// One-time recovery code.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct RecoveryCode {
     /// Recovery code value.
     pub code: SecretString,
@@ -349,6 +363,7 @@ pub struct RecoveryCode {
 
 /// One overwritten version retained inside the encrypted payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoryEntry {
     /// Revision this snapshot belonged to.
     pub revision: u64,
@@ -360,6 +375,7 @@ pub struct HistoryEntry {
 
 /// Decrypted item payload plus bounded version history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(deny_unknown_fields)]
 pub struct VaultItem {
     /// Current payload.
     pub payload: ItemPayload,
@@ -392,8 +408,12 @@ impl VaultItem {
         }
     }
 
-    /// Validates the bounded history against the current revision.
-    pub(crate) fn validate(&self, current_revision: u64) -> bool {
+    /// Returns whether the current payload and history satisfy the registry
+    /// rules for `current_revision`.
+    ///
+    /// Importers and archive readers use this before accepting serialized
+    /// items; [`ItemEnvelope`](crate::ItemEnvelope) applies it automatically.
+    pub fn is_valid(&self, current_revision: u64) -> bool {
         self.history.len() <= Self::MAX_HISTORY
             && self
                 .history
