@@ -8,6 +8,11 @@ updates:
     groups:
       rust-dependencies:
         patterns: ["*"]
+    # opaque-ke 4.0.1's TripleDh implementation requires sha2 0.10's digest
+    # traits. Re-enable sha2 0.11 updates when opaque-ke supports digest 0.11.
+    ignore:
+      - dependency-name: "sha2"
+        versions: [">= 0.11"]
   - package-ecosystem: cargo
     directory: /crates/otter-crypto/fuzz
     schedule:
