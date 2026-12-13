@@ -16,6 +16,7 @@ wire formats and cryptographic contracts; this file covers implementation assura
 | C6 | Verification is continuous, not one-shot | vectors + proptest + fuzz + Miri + ASan/TSan + mutation testing + coverage gate |
 | C7 | The dependency graph and release inputs are locked, reviewable, and reproducible | `Cargo.lock`, `cargo-deny`, RustSec audit, SHA-pinned actions, pinned toolchain, SBOM + provenance, independent rebuild comparison |
 | C8 | Timing does not branch on secret data in the audited primitives | constant-time equality, branchless GF(32)/GF(256) arithmetic, no secret-indexed lookup tables |
+| C9 | The vault database is confidential and authenticated at rest, and schema changes are auditable | SQLCipher AES-256-CBC + HMAC-SHA512 with a pinned LibTomCrypt provider and plaintext header of zero, raw `LocalDbKey` (no SQLCipher KDF), BLAKE3-checksummed migration ledger with a frozen schema hash, `application_id` marker, WAL/AT-rest encryption tests |
 
 ## Threat model
 
@@ -70,12 +71,18 @@ plaintext, audit ledger.
   `GuardedSecret`.
 - PQ pairing combines X25519 and ML-KEM-768 through HKDF with a transcript digest and
   a six-digit SAS.
+- SQLCipher encrypts every page under `LocalDbKey`; item envelopes independently
+  bind `(vault_id, item_id, revision)`, so a row copied to another item or vault
+  fails even when the database key is present.
+- Schema changes are SQL files with BLAKE3 ledger checksums; a unit test freezes
+  the released migration hash.
 
 ### 3. Verification layer
 
 | Gate | Command | What it catches |
 |------|---------|-----------------|
 | Frozen vectors | `cargo test --test crypto_vectors` | Cross-platform byte drift |
+| Storage suite | `cargo test -p otter-storage` | At-rest encryption, key mismatch, migration checksums, row/AAD binding, corrupt pages |
 | Property tests | `cargo test --test proptest_crypto` | Malleability, binding, domain separation, subset recovery |
 | Hardening tests | `cargo test --test hardening` | Debug leaks, panic/poison, zeroization, malformed input, empty AAD |
 | Fault injection | `cargo test --features fault-injection --test fault_injection` | `mmap`/`mprotect`/`mlock` failure rollback and recovery |
